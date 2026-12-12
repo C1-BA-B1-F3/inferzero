@@ -2267,13 +2267,22 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
   }
 #endif
 }
+// -DMT_SPLIT (gemv_mt, gemv_mt_v; a DeltaNet layer's stacked qkv + z, ARC_GDN_QZ_MT): the rows from ns on go to a
+// second output, C2[t * ldc2 + n - ns]; the same sums
+#ifdef MT_SPLIT
+#define MT_SPLIT_ARGS , __global float* C2, int ns, int ldc2
+#define MT_DST(t, n) ((n) < ns ? C + (size_t)(t) * ldc + c_off + (n) : C2 + (size_t)(t) * ldc2 + (n) - ns)
+#else
+#define MT_SPLIT_ARGS
+#define MT_DST(t, n) (C + (size_t)(t) * ldc + c_off + (n))
+#endif
 #ifndef TB
 #define TB 2
 #endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                         __global const float* asc, __global const ushort* absum, int M, int T, __global float* C,
-                        int ldc, int c_off, int accumulate) {
+                        int ldc, int c_off, int accumulate MT_SPLIT_ARGS) {
   // Token-outer form: the GROWS rows' blocks are decoded first, then each token's activations are loaded once for
   // all rows (instead of once per row: half the activation reads with 2 rows, one scale load per token
   // instead of one per row and token), each half block (4 words) one half ahead of its use, so a load is always in
@@ -2398,7 +2407,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
       const float v = sub_group_reduce_add(acc[r][t]), v2 = sub_group_reduce_add(acc[r][t + MT_TH]);
       const int n = r0 + r;
       if (lane == 0 && n < N && t < T) {
-        __global float* dst = C + (size_t)t * ldc + c_off + n;
+        __global float* dst = MT_DST(t, n);
         *dst = (accumulate ? *dst + v : v) + v2;
       }
     }
@@ -2410,7 +2419,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
       const float v = HEAD_OUT(sub_group_reduce_add(acc[r][t]));
       const int n = r0 + r;
       if (lane == 0 && n < N && t < T) {
-        __global float* dst = C + (size_t)t * ldc + c_off + n;
+        __global float* dst = MT_DST(t, n);
         *dst = accumulate ? *dst + v : v;
       }
     }
@@ -2428,7 +2437,7 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                       __global const float* asc, __global const ushort* absum, int M, int T, __global float* C,
-                      int ldc, int c_off, int accumulate) {
+                      int ldc, int c_off, int accumulate MT_SPLIT_ARGS) {
   // Token-outer form (as gemv_mt_v): the GROWS rows are staged and decoded first, then each token's activations
   // are loaded once for all rows, half a block ahead of their use, without per-token branches (tokens t >= T
   // read token T - 1, results not stored; lanes past the last superblock read a valid block and get a zero scale).
@@ -2539,7 +2548,7 @@ __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const ui
       const float v = HEAD_OUT(sub_group_reduce_add(acc[r][t]));
       const int n = r0 + r;
       if (lane == 0 && n < N && t < T) {
-        __global float* dst = C + (size_t)t * ldc + c_off + n;
+        __global float* dst = MT_DST(t, n);
         *dst = accumulate ? *dst + v : v;
       }
     }

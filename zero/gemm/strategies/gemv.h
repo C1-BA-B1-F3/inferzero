@@ -442,6 +442,19 @@ void plan_gemv(const GpuWeight& w, gemm::GemvParams& g) const {
   }
   g.pf = g.vk ? 0 : gemv_pf_kind();  // (gemv_v reads its own way: no reads-ahead option; cached per engine)
 }
+// A DeltaNet layer's qkv and z in one launch for 2-8 rows too (ARC_GDN_QZ_MT=1, 2026-12-12, opt-in until a B60 / B70
+// measures it): the stacked rows one token already reads (Layer::qz), gemv_mt / gemv_mt_v with a second output for z's
+// rows (decode.cl -DMT_SPLIT); bit for bit. layer_gdn arms it around its one call; 2 rows a sub-group at most (4 at 8
+// rows spill at 128 registers, ocloc 26.40). Every plan of 2-8 rows is this route, so an armed call always takes it
+struct GemvMtSplit {
+  cl_mem C2 = nullptr;  // (the rows from ns on; null: not armed)
+  int ns = 0, ldc2 = 0;
+};
+GemvMtSplit mt_split_;
+static bool gdn_qz_mt_on() {
+  static const bool on = getenv("ARC_GDN_QZ_MT") && atoi(getenv("ARC_GDN_QZ_MT")) != 0;
+  return on;
+}
 // 2-8 rows: gemv_mt_v for the codebook types, IQ3_S and Qwen3-ASR's two-pass Q8_0; the rows per sub-group by type, row
 // length and token count, then by the GPU's thread count on discrete cards (gemv_mt_rows_by_threads).
 // 27B, 8 rows (bench/gemv_bench): IQ3_XXS gate 23.4 -> 42.9 GB/s with 4 rows per sub-group, IQ3_S down (now gemv_mt_v)
@@ -466,6 +479,7 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   // (two-pass mode, 2-4 tokens: gemv_mt_v with the residuals as TB further slots, -DQ2F, both passes in one launch)
   m.fused = q2_fuse_ && m.vk && acc <= 1;
   m.rows = gemv_mt_rows_by_threads(w, cur_T_, gr, m.fused);
+  if (mt_split_.C2) m.rows = std::min(m.rows, 2);
   m.tb = m.fused ? 2 * cur_T_ : cur_T_;
   // (the fused form at rows x slots >= 32 spills with the B-series' 128, ocloc 26.24 bmg-g31: 4 rows and 4 tokens 14-50
   //  scratch messages a thread, 2 rows and 8 tokens 21-55; 16 or fewer none. Kept at 128 until a B60 / B70 MTP A B with
@@ -595,12 +609,13 @@ void mm_gemv_mt(const char* name, const GpuWeight& w, const gemm::GemvMtParams& 
                                      std::to_string(w.type) + " -DGROWS=" + std::to_string(gr) + " -DTB=" +
                                      std::to_string(m.tb) + head_defs(m.head) +
                                      (fuse ? " -DQ2F" + q2_defs_ : std::string()) + iq3t_def(w) + gv_mask_def(w, vk) +
-                                     gv_sgn_def(),
+                                     gv_sgn_def() + (mt_split_.C2 ? " -DMT_SPLIT" : ""),
                        vk ? "gemv_mt_v" : "gemv_mt");
   q2_fused_ = fuse;
   int N = w.N, K = w.K, M = Mp, T = cur_T_;
   rd_bytes += raw_bytes(w);
   set_args(k, 0, w.raw, N, K, tabs_, aq_, asc_, absum_, M, T, C, ldc, c_off, a);
+  if (mt_split_.C2) set_args(k, 13, mt_split_.C2, mt_split_.ns, mt_split_.ldc2);
   size_t g1 = ((size_t)(N + gr - 1) / gr * 16 + 255) / 256 * 256, l1 = 256;
   launch_bytes(gemv_bytes(raw_bytes(w), K, N, fuse ? 2 * T : T, a));
   run(name, k, 1, &g1, &l1);

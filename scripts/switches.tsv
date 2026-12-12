@@ -101,6 +101,7 @@ ARC_GDN_FUSE2	DeltaNet	yes	kind,test	catalog + tuner
 ARC_GDN_L1PF	DeltaNet	yes	sweep,kind	catalog + tuner
 ARC_GDN_NORM_EPI	DeltaNet	yes	sweep,kind,test	opt-in everywhere: flat on Xe-LPG (2026-12-07); the B-series to measure (bit for bit)
 ARC_GDN_PF	DeltaNet	yes	sweep,kind	catalog + tuner
+ARC_GDN_QZ_MT	DeltaNet	yes	kind	opt-in (bit for bit, 2-8 rows): a B60 / B70 to measure with --mtp
 ARC_GDN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
 ARC_GEMM_2D	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_2D_PF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
@@ -202,6 +203,7 @@ ARC_HC_FLAT	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for b
 ARC_HC_LFUSE	a model's own path: Flash Next	yes	kind	the default since 2026-12-09 (bit for bit, single tokens: the FFN combine inside the next layer's mixer, one launch fewer a layer); =0 off; the owners' --prof-gen A B B A decide per kind
 ARC_HC_Q8EXACT	a model's own path: Flash Next	yes	kind	registry row
 ARC_HC_RINV	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_UPQSG / HC_UPN (bit for bit; Xe-LPG, a B580 and a B390 faster); =0 off
+ARC_HC_UP_SHAPE	a model's own path: Flash Next	yes	kind	opt-in (bit for bit, 2-8 rows): a B60 / B70 to measure with --mtp
 ARC_HC_UPN	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_UPQSG / HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off
 ARC_HC_UPQ	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_HC_UPQSG	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_UPN / HC_RINV (bit for bit; Xe-LPG, a B580 and a B390 faster); =0 off

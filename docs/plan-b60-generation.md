@@ -255,6 +255,8 @@ the model repeat a token; not taken again on real text.
   spills at 2, 3, 4 and 8 rows first, as for b and d.
 - d. The routing, scan and scatter in one launch.
 - e. DeltaNet's q / k / v / z in one launch for 2-8 rows, as one token has it: 3.7 ms of a pass on the laptop.
+  `ARC_GDN_QZ_MT=1`, opt-in.
+- `hc_up1` with the fixed shape at 2-8 rows: `ARC_HC_UP_SHAPE=1`, opt-in.
 - `hc_down1`'s 2,176 at 2-8 rows waits for a B70's answer on `ARC_HC_DOWN_WAVE`.
 
 ## Facts for the measurements

@@ -60,8 +60,16 @@
         H8Share sh(this);  // (one rotation of the input for both, engine_h8.h; with ARC_H8_NORM made by the norm)
         if (!hp.hc) rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.qkv);
         npu = npu_qkv_start(L, T, Mp);  // (ARC_NPU=1: the NPU's share of attn_qkv, zero/npu/engine_npu.h)
-        if (!npu) qkv_gemv("gemm_qkv", L.qkv, big_, C);
-        linear("gemm_z", L.z, Mp, z_, Di, 0, false, a_in);
+        // (a verification or batched pass, ARC_GDN_QZ_MT=1: both from the stack in one launch,
+        //  zero/gemm/strategies/gemv.h; not a split model, nor a stack that holds the gates' rows as well)
+        if (!npu && gdn_qz_mt_on() && cur_T_ > 1 && cur_T_ <= 8 && L.qz.raw && !L.qz_ab && !tp_on()) {
+          mt_split_ = {z_, C, Di};
+          struct Off { GemvMtSplit& s; ~Off() { s = {}; } } off{mt_split_};  // (an exception too)
+          linear("gemm_qkvz", L.qz, Mp, big_, C, 0, false, a_in);
+        } else {
+          if (!npu) qkv_gemv("gemm_qkv", L.qkv, big_, C);
+          linear("gemm_z", L.z, Mp, z_, Di, 0, false, a_in);
+        }
       }
       gdn_ab_input(L, Mp, a_in);
       if (npu) npu_qkv_finish(L, Mp);

@@ -50,6 +50,16 @@
            " -DHC_SN=" + std::to_string(N) + " -DHC_SKP=" + std::to_string(hc_lr_pad()) +
            " -DHC_SLR=" + std::to_string(hp.hc_lr);
   }
+  // ARC_HC_UP_SHAPE=1 (2026-12-12, opt-in until a B60 / B70 measures it): hc_up1 with its shape as constants for the
+  // 2-8 rows of a verification pass too, bit for bit; 17-32 % fewer instructions at 4 and 8 rows (ocloc 26.40). At 128
+  // registers on the B-series, where no row count spills; elsewhere at 256 (the 125H's driver 9175 at 128: up to 4,320
+  // bytes a thread, at 256 none)
+  std::string hc_up_shape_defs(int T, const std::string& shp) const {
+    static const bool on = getenv("ARC_HC_UP_SHAPE") && atoi(getenv("ARC_HC_UP_SHAPE")) != 0;
+    if (T == 1) return shp;
+    if (!on || shp.empty()) return std::string();
+    return shp + (gemm_kind() == gemm::Kind::Xe2HPG ? "" : " -cl-intel-256-GRF-per-thread");
+  }
   // ARC_HC_DOWN_WAVE=1 (2026-12-12, opt-in until a Pro B70 measures it; plan-b60-generation): one token's hc_down1
   // without its last work-group a slice, whose 16 rows (Qwen4: 4 inject rows and 12 of padding) go to the other groups
   // (-DHC_TAIL, bit for bit): 2,048 sub-groups instead of 2,176, a B70's 2,048 hardware threads. Needs 16 other groups
@@ -111,9 +121,9 @@
       static const bool upqsg_env = !getenv("ARC_HC_UPQSG") || atoi(getenv("ARC_HC_UPQSG")) != 0;
       if (upqsg_env && upq) upn += " -DHC_UPQ_SG";
       // (hc_up1 with the shape for one row only: built so for 3-8 rows it spilled on the laptop's driver, 1,056-4,224
-      //  bytes a thread, F32 and Q8S alike; hc_down1 did not at any row count)
+      //  bytes a thread, F32 and Q8S alike; hc_down1 did not at any row count; ARC_HC_UP_SHAPE: hc_up_shape_defs)
       cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + (upq ? " -DHC_UPQ " + h8f_defs_ : std::string()) +
-                                       (T == 1 ? shp : std::string()) + cmbd, "hc_up1");
+                                       hc_up_shape_defs(T, shp) + cmbd, "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (upq) {
         if (!hc_cnt_) {

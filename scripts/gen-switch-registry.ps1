@@ -214,6 +214,8 @@ $overrides["HC_RINV"] = "the default since 2026-12-07 with HC_UPQSG / HC_UPN (bi
 $overrides["HC_FLAT"] = "opt-in everywhere (bit for bit): the B60 to measure (hc_down1 / hc_up1 per launch), then the default where it wins"
 $overrides["HC_CFUSE"] = "the default since 2026-12-08 (bit for bit, single tokens; a B60 +1.3 %, Xe-LPG +5 %); =0 off"
 $overrides["HC_LFUSE"] = "the default since 2026-12-09 (bit for bit, single tokens: the FFN combine inside the next layer's mixer, one launch fewer a layer); =0 off; the owners' --prof-gen A B B A decide per kind"
+$overrides["HC_UP_SHAPE"] = "opt-in (bit for bit, 2-8 rows): a B60 / B70 to measure with --mtp"
+$overrides["GDN_QZ_MT"] = "opt-in (bit for bit, 2-8 rows): a B60 / B70 to measure with --mtp"
 $overrides["HC_DOWN_WAVE"] = "opt-in (bit for bit, single tokens): the B70 to measure (#122), then by thread count"
 $overrides["SPILL_REBUILD"] = "the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's"
 # (phase2/gv-words: plain IQ3_S's GEMV decode reading words, 16-lane GPUs only, opt-in until a B70 / B60 measures it)
