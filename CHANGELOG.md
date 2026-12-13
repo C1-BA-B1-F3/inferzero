@@ -8,6 +8,11 @@
   on Alchemist cards (A770, A750, A580, A380) two generation steps also read their inputs ahead in better portions.
   The B-series, the B390 and the Arc 140T are not measured.
 
+- **Several GPUs, `ARC_TP_DEVSYNC=1` (opt-in): where the driver refuses a direct copy between GPUs, that no longer ends
+  the first long prompt with an out-of-memory error** (three Pro B50s, reported by catduckgnaf, #131). The copy is
+  tried at load, and where it is refused the GPUs go through host memory and the log says why. The setting also takes a
+  few MB on each card instead of over 100 where only generated tokens use it. Not yet confirmed on those cards.
+
 ## 2026-12-13: released as 2026.12.13.02
 
 - **Fixed: 2026.12.13.01 made Qwen4's long prompts slower on Core Ultra 100 H laptops, up to 16 % at 32K tokens, in

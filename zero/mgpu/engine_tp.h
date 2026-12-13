@@ -328,6 +328,8 @@ inline void tp_inbox_fence(const TpComm& c, int r, int h) {
   ZE_CHECK(zeCommandListAppendMemoryRangesBarrier(zrt::imm(), 1, &sz, &p, nullptr, 0, nullptr));
 }
 
+// The rows an inbox half holds where only one-step sums go direct (p2p_tokens_only): the default's most, below
+constexpr int kTpOneStepRows = 64;
 // From this many rows (prompt chunks) the f16 reduce-scatter; fewer (a generated token, drafts) keep the one-step f32
 // sum, whose cost is its latency, not its bytes. ARC_TP_SUM=f32: the one-step f32 sum always (the build before).
 // ARC_TP_RS_MIN=N: the reduce-scatter from N rows instead of 64 (to measure on B60s; at least the GPU count)
@@ -336,7 +338,7 @@ inline bool tp_rs_rows(int rows, int n) {
     const char* e = getenv("ARC_TP_SUM");
     if (e != nullptr && std::string(e) == "f32") return INT_MAX;
     const char* m = getenv("ARC_TP_RS_MIN");
-    return m ? std::max(1, atoi(m)) : 64;
+    return m ? std::max(1, atoi(m)) : kTpOneStepRows;
   }();
   return rows >= min_rows && rows >= n;
 }
@@ -382,7 +384,8 @@ inline void Engine::tp_reduce_at(int rows, const TpSum& a) {
   const TpKs ks = tp_ks(a);
   const int h = c.half[r];
   // (direct: the part to every GPU's inbox, its own included, packed; a part too large for a half, which only
-  //  ARC_TP_SUM=f32 makes, goes through host memory as before; every GPU decides alike, from the same rows)
+  //  ARC_TP_SUM=f32 or a larger ARC_TP_RS_MIN makes, goes through host memory; every GPU decides alike, from the
+  //  same rows and the one half_b)
   const bool p2p = c.p2p && !c.p2p_prompt_only && !a.bg && (size_t)c.n * n * 4 <= c.half_b;
   cl_ulong off = (cl_ulong)h * c.n * c.slot_floats, stride = c.slot_floats;
   if (p2p) {
@@ -1468,6 +1471,23 @@ class TpEngine {
     }
     return b / std::max(best, 1e-9) / 1e9;
   }
+  // One copy from this GPU into every other GPU's inbox, on the list and at the size a generated token's sum uses: what
+  // refused it, or empty. On three Pro B50s (catduckgnaf, #131) the timed links were fine, and the run ended at its
+  // first such copy, out of device memory. Called by one GPU at a time
+  std::string inbox_refused(int r) {
+    const size_t part = comm_.half_b / comm_.n;
+    char b[120];
+    for (int k = 0; k < comm_.n; ++k) {
+      if (k == r) continue;
+      const ze_result_t e = zeCommandListAppendMemoryCopy(zrt::imm(), comm_.inbox[k] + r * part,
+                                                          comm_.inbox[r] + r * part, part, nullptr, 0, nullptr);
+      if (e == ZE_RESULT_SUCCESS) continue;
+      snprintf(b, sizeof b, "GPU %d's copy into GPU %d's inbox was refused, 0x%x", r, k, (unsigned)e);
+      return b;
+    }
+    zrt::sync();
+    return "";
+  }
   // How the sums cross between GPUs on this machine, from its links timed once here (16 MB copies, one GPU at a time):
   // through pinned host memory, which every GPU reaches, or straight into the other GPUs' memory (TpComm::p2p) when
   // the driver reports peer access between every pair and the slowest direct copy is at least as fast as the slowest
@@ -1616,7 +1636,9 @@ class TpEngine {
     if (devsync_forced) why = "ARC_TP_DEVSYNC=1 takes the direct path for generated tokens; the link check: " + why;
     if (use && tpo_wanted()) use = false, why = "ARC_TP_OVERLAP keeps them in host memory";
     if (use) {
-      comm_.half_b = (size_t)(n + 1) * comm_.slot_floats * 2;
+      // (only one-step sums direct: room for those, a few MB, not for a prompt chunk's, ~134 MB a GPU on three B50s)
+      const int E = shards_[0]->hp.n_embd;
+      comm_.half_b = tokens_only ? (size_t)n * kTpOneStepRows * E * 4 : (size_t)(n + 1) * comm_.slot_floats * 2;
       comm_.inbox.assign(n, nullptr);
       for (int q = 0; q < n; ++q)  // (one GPU at a time, as above)
         run_on({q}, [&](int r) {
@@ -1629,12 +1651,17 @@ class TpEngine {
           } catch (const std::exception&) {}  // (out of memory: checked below)
           zrt::oom_throws = false;
         }, false, false);
+      std::string no;
       if (!std::all_of(comm_.inbox.begin(), comm_.inbox.end(), [](char* p) { return p != nullptr; })) {
+        snprintf(b, sizeof b, "no GPU memory for the inboxes (%.0f MB each)", 2 * comm_.half_b / 1e6);
+        no = b;
+      }
+      for (int q = 0; q < n && no.empty(); ++q) run_on({q}, [&](int r) { no = inbox_refused(r); }, false, false);
+      if (!no.empty()) {
         for (char* p : comm_.inbox)
           if (p) zrt::mem_free(zrt::ctx, p);
         comm_.inbox.clear();
-        snprintf(b, sizeof b, "no GPU memory for the inboxes (%.0f MB each)", 2 * comm_.half_b / 1e6);
-        use = false, why = b;
+        use = false, why = no;
       }
     }
     comm_.p2p = use;
@@ -1685,6 +1712,16 @@ class TpEngine {
           comm_.sem.clear();
           no = "no GPU memory for the semaphores";
         }
+        // (one write of each GPU into every other's semaphores, of the 0 that is there: refused here, not in a run)
+        std::atomic<bool> ok{true};
+        for (int q = 0; q < n && !no && ok; ++q)
+          run_on({q}, [&](int r) {
+            TpComm::ZexWrite wd{0x4};
+            for (int k = 0; k < n; ++k)
+              if (k != r && comm_.zex_write(zrt::imm(), &wd, comm_.sem[k] + TpComm::kSemStride * r, 0) != 0) ok = false;
+            zrt::sync();
+          }, false, false);
+        if (!ok) no = "a write into another GPU's semaphore was refused";
       }
       comm_.devsync = !no;
       // (the zex descriptors have no stype / version: the layout of today's zex_common.h, checked on Linux compute

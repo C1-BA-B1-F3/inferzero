@@ -181,7 +181,8 @@ inferzero: the GPUs' sums go straight from GPU to GPU (13.0 GB/s directly agains
 
 The sums go direct when the slowest direct copy is at least 0.8 times the slowest direction of the host links. Then
 every GPU gets an inbox in its own memory, 2 × (N + 1) × chunk × n_embd × 2 bytes (2 GPUs, the 27B at chunk 512:
-31 MB). Its layout is a half of the host buffer:
+31 MB; only generated tokens direct, `ARC_TP_DEVSYNC=1` over a slower direct link: 2 x N x 64 rows x n_embd x 4
+bytes, a few MB). Its layout is a half of the host buffer:
 - the prompt sums (the f16 reduce-scatter in pieces): a GPU's copy engine writes block k's pieces straight into GPU
   k's inbox, and its own block's sums into every other GPU's inbox;
 - the one-step f32 sum (generated tokens): each GPU copies its part into every GPU's inbox.
@@ -204,6 +205,8 @@ Failsafes:
 - a GPU without memory for its inbox: the sums go through host memory;
 - a direct copy the driver refuses at the timing, though it reported peer access (an IOMMU in the way): host memory, and
   the log says so;
+- one copy from every GPU into every other's inbox, right after they are made, at the size a generated token's sum
+  uses (since 2026-12-13, #131): refused, the sums go through host memory, with the reason on the "sums go" line;
 - a timed copy that does not finish within 20 s: the load stops with an error that says to set `ARC_TP_P2P=0`;
 - before a GPU's kernels read its inbox, a memory-ranges barrier on its list, so it never reads an earlier sum's values
   from its caches (the host knows the other GPUs' copies are done; the GPU itself is not told). One GPU cannot show such
