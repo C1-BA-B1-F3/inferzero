@@ -174,6 +174,19 @@ static std::vector<float> fake_quant(const std::string& name, const std::vector<
   if (!name_sel("REF_Q", name) || name_sel("REF_QX", name)) return X;
   const int B = getenv("REF_QB") ? atoi(getenv("REF_QB")) : 256;
   std::vector<float> q = X;
+  if (getenv("REF_QOUT")) {  // (local probe: each block's largest value kept f32, the rest scaled by the next)
+    for (size_t b = 0; b < q.size(); b += B) {
+      const size_t e = std::min(q.size(), b + (size_t)B);
+      size_t im = b;
+      for (size_t i = b; i < e; ++i)
+        if (std::fabs(q[i]) > std::fabs(q[im])) im = i;
+      const float keep = q[im];
+      q[im] = 0;
+      round_int8(&q[b], e - b, B, 1);
+      q[im] = keep;
+    }
+    return q;
+  }
   round_int8(q.data(), q.size(), B, name_sel("REF_Q2", name) ? 2 : 1);
   (void)K;
   return q;
@@ -1870,6 +1883,12 @@ int main(int argc, char** argv) {
       }
     }
     for (size_t i = 0; i < x.size(); ++i) x[i] += d[i];
+    if (argc > 3)  // (local probe, 2026-12-14: the residual rows 576 and 600 after each block, next to the log-probs)
+      for (int r : {576, 600})
+        if (r < T) {
+          FILE* fd = fopen((std::string(argv[3]) + ".d" + std::to_string(r)).c_str(), il ? "ab" : "wb");
+          if (fd) fwrite(&x[(size_t)r * E], 4, E, fd), fclose(fd);
+        }
     zlog::eprintf("\rlayer %d/%d", il + 1, nl);
   }
   // (qwen4exp: no output norm, the final hyper-connection mixer is one)
