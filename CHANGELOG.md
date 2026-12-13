@@ -13,6 +13,10 @@
   tried at load, and where it is refused the GPUs go through host memory and the log says why. The setting also takes a
   few MB on each card instead of over 100 where only generated tokens use it. Not yet confirmed on those cards.
 
+- **The log's "kernel ... spills N bytes per thread" line is information now, not a warning.** It only says that a GPU
+  kernel keeps some values in memory. The answers are right, and that form can be the fastest one for your card, so
+  there is nothing to do or report. A form that spills may now be a default where cards measure it faster.
+
 ## 2026-12-13: released as 2026.12.13.02
 
 - **Fixed: 2026.12.13.01 made Qwen4's long prompts slower on Core Ultra 100 H laptops, up to 16 % at 32K tokens, in
