@@ -1471,22 +1471,29 @@ class TpEngine {
     }
     return b / std::max(best, 1e-9) / 1e9;
   }
-  // One copy from this GPU into every other GPU's inbox, on the list and at the size a generated token's sum uses: what
-  // refused it, or empty. On three Pro B50s (catduckgnaf, #131) the timed links were fine, and the run ended at its
-  // first such copy, out of device memory. Called by one GPU at a time. The copies that were taken are done when it
-  // returns, so the caller may free the inboxes; where waiting for them fails too, it throws and they must stay
-  std::string inbox_refused(int r) {
+  // One copy from this GPU into every other GPU's inbox, on each list the sums will use (a generated token's: the main
+  // one; a prompt chunk's, with `prompt`: the copy list too): what refused it, or empty. On three Pro B50s
+  // (catduckgnaf, #131) the timed links were fine, and the run ended at its first such copy, out of device memory, on
+  // either list. Called by one GPU at a time. The copies that were taken are done when it returns, so the caller may
+  // free the inboxes; where waiting for them fails too, it throws and they must stay
+  std::string inbox_refused(int r, bool prompt) {
     const size_t part = comm_.half_b / comm_.n;
-    char b[120] = "";
-    for (int k = 0; k < comm_.n && !b[0]; ++k) {
-      if (k == r) continue;
-      const ze_result_t e = zeCommandListAppendMemoryCopy(zrt::imm(), comm_.inbox[k] + r * part,
-                                                          comm_.inbox[r] + r * part, part, nullptr, 0, nullptr);
-      if (e != ZE_RESULT_SUCCESS)
-        snprintf(b, sizeof b, "GPU %d's copy into GPU %d's inbox was refused, 0x%x", r, k, (unsigned)e);
-    }
+    char b[140] = "";
+    ze_command_list_handle_t cp = prompt ? zrt::tp_copy_list() : nullptr;
+    auto tried = [&](ze_command_list_handle_t l, const char* what) {
+      for (int k = 0; k < comm_.n && !b[0]; ++k) {
+        if (k == r) continue;
+        const ze_result_t e = zeCommandListAppendMemoryCopy(l, comm_.inbox[k] + r * part, comm_.inbox[r] + r * part,
+                                                            part, nullptr, 0, nullptr);
+        if (e != ZE_RESULT_SUCCESS)
+          snprintf(b, sizeof b, "GPU %d's %s into GPU %d's inbox was refused, 0x%x", r, what, k, (unsigned)e);
+      }
+    };
+    tried(zrt::imm(), "copy");
+    if (cp) tried(cp, "prompt copy");
     try {
       zrt::sync();
+      if (cp) zrt::list_wait(cp);
     } catch (const std::exception& x) {
       if (!b[0]) throw;
       throw std::runtime_error(std::string(b) + ", and the copies before it did not finish (" + x.what() +
@@ -1663,7 +1670,8 @@ class TpEngine {
         no = b;
       }
       try {
-        for (int q = 0; q < n && no.empty(); ++q) run_on({q}, [&](int r) { no = inbox_refused(r); }, false, false);
+        for (int q = 0; q < n && no.empty(); ++q)
+          run_on({q}, [&](int r) { no = inbox_refused(r, !tokens_only); }, false, false);
       } catch (...) {
         comm_.inbox.clear();  // (not freed: a copy may still be writing there; the load ends)
         throw;
