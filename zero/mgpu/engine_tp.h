@@ -1473,20 +1473,26 @@ class TpEngine {
   }
   // One copy from this GPU into every other GPU's inbox, on the list and at the size a generated token's sum uses: what
   // refused it, or empty. On three Pro B50s (catduckgnaf, #131) the timed links were fine, and the run ended at its
-  // first such copy, out of device memory. Called by one GPU at a time
+  // first such copy, out of device memory. Called by one GPU at a time. The copies that were taken are done when it
+  // returns, so the caller may free the inboxes; where waiting for them fails too, it throws and they must stay
   std::string inbox_refused(int r) {
     const size_t part = comm_.half_b / comm_.n;
-    char b[120];
-    for (int k = 0; k < comm_.n; ++k) {
+    char b[120] = "";
+    for (int k = 0; k < comm_.n && !b[0]; ++k) {
       if (k == r) continue;
       const ze_result_t e = zeCommandListAppendMemoryCopy(zrt::imm(), comm_.inbox[k] + r * part,
                                                           comm_.inbox[r] + r * part, part, nullptr, 0, nullptr);
-      if (e == ZE_RESULT_SUCCESS) continue;
-      snprintf(b, sizeof b, "GPU %d's copy into GPU %d's inbox was refused, 0x%x", r, k, (unsigned)e);
-      return b;
+      if (e != ZE_RESULT_SUCCESS)
+        snprintf(b, sizeof b, "GPU %d's copy into GPU %d's inbox was refused, 0x%x", r, k, (unsigned)e);
     }
-    zrt::sync();
-    return "";
+    try {
+      zrt::sync();
+    } catch (const std::exception& x) {
+      if (!b[0]) throw;
+      throw std::runtime_error(std::string(b) + ", and the copies before it did not finish (" + x.what() +
+                               "): restart with ARC_TP_P2P=0");
+    }
+    return b;
   }
   // How the sums cross between GPUs on this machine, from its links timed once here (16 MB copies, one GPU at a time):
   // through pinned host memory, which every GPU reaches, or straight into the other GPUs' memory (TpComm::p2p) when
@@ -1656,7 +1662,12 @@ class TpEngine {
         snprintf(b, sizeof b, "no GPU memory for the inboxes (%.0f MB each)", 2 * comm_.half_b / 1e6);
         no = b;
       }
-      for (int q = 0; q < n && no.empty(); ++q) run_on({q}, [&](int r) { no = inbox_refused(r); }, false, false);
+      try {
+        for (int q = 0; q < n && no.empty(); ++q) run_on({q}, [&](int r) { no = inbox_refused(r); }, false, false);
+      } catch (...) {
+        comm_.inbox.clear();  // (not freed: a copy may still be writing there; the load ends)
+        throw;
+      }
       if (!no.empty()) {
         for (char* p : comm_.inbox)
           if (p) zrt::mem_free(zrt::ctx, p);
