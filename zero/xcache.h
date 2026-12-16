@@ -1308,19 +1308,18 @@ struct XCache {
       settle_pf(false);  // (complement mode: its demotions not waited for, their records left unused)
     }
   }
-  // ARC_XDEEP=auto, the default on discrete cards: a deep prefetch of X only where more of its missing experts
-  // come from the SSD than a staging half holds. A plain one reads that many ahead itself and copies only the
-  // experts the routing chose, so up to there the deep one saves no SSD wait and copies the others for nothing:
-  // an A770 with 79 % of Inkling's experts cached and the rest in RAM copied 9,061 records for three 4K prompts against
-  // 1,413, and ran 20 % slower (#125, 2026-12-16).
+  // ARC_XDEEP=auto: a deep prefetch of X only where more of its missing experts come from the SSD than a staging half
+  // holds. A plain one reads that many ahead itself and copies only the experts the routing chose, so up to there the
+  // deep one saves no SSD wait and copies the others for nothing: an A770 with 79 % of Inkling's experts cached and the
+  // rest in RAM copied 9,061 records for three 4K prompts against 1,413, and ran 20 % slower (#125, 2026-12-16).
   // Asked before each prefetch, as the RAM tier fills during the first prompt. A layer prefetched for an earlier chunk
-  // keeps what it has. Unset: the rule on discrete cards, always deep on iGPUs (not measured there); =1: always deep
+  // keeps what it has. Unset: always deep, as before
   bool deep_pays(int X) const {
-    static const int env = [] {
+    static const bool by_rule = [] {
       const char* e = getenv("ARC_XDEEP");
-      return !e ? -1 : !strcmp(e, "auto") ? 1 : 0;
+      return e && !strcmp(e, "auto");
     }();
-    if (!(env < 0 ? !zrt::integrated() : env == 1) || X < 0 || X >= NL || pool_of[X] < 0) return true;
+    if (!by_rule || X < 0 || X >= NL || pool_of[X] < 0) return true;
     if (pf_.joinable() && pf_layer_ == X) return true;  // (a deep one runs: prefetch_deep leaves it alone)
     if (stage_layer[X % 2] == X) return false;          // (staged already: prefetch leaves it alone)
     int ssd = 0;
@@ -1331,7 +1330,7 @@ struct XCache {
   // tokens: how many go through X before the layer after it. A deep prefetch reads every missing expert of X, so it
   // waits for enough of them (ARC_XDEEP_MIN, 2048) that nearly all get used: 808 tokens (8080 routes over 512
   // experts) left about a quarter of the experts it read unused.
-  // deep_pays() decides too, each time (ARC_XDEEP).
+  // ARC_XDEEP=auto (opt-in): deep_pays() decides too, each time.
   void prefetch(int X, int tokens) {
     static const int deep_min = getenv("ARC_XDEEP_MIN") ? atoi(getenv("ARC_XDEEP_MIN")) : 2048;
     if (deep_on() && last_l >= 0 && tokens >= deep_min && deep_pays(X)) { prefetch_deep(X); return; }

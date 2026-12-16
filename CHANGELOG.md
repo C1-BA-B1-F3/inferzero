@@ -2,10 +2,9 @@
 
 ## Unreleased
 
-- **Long prompts of MoE models that do not fit in a discrete card's memory** copy a layer's experts ahead only where it
-  saves waiting for the SSD. With the rest of the experts in RAM, they now copy only those the prompt uses: an A770 ran
-  a 4K prompt of Inkling 2 Mini 27 % faster without the copies ahead. `ARC_XDEEP=1` is the old way, `auto` turns
-  the new one on for iGPUs too.
+- **`ARC_XDEEP=auto` (opt-in), for MoE models that do not fit in the card's memory:** long prompts copy a layer's
+  experts ahead only where it saves waiting for the SSD. With the rest of the experts in RAM, they then copy only those
+  the prompt uses.
 - **The `experts:` line counts copies to the card apart from records only staged on the host**, and `--bench-pp` prints
   the copies of each run.
 - **`--ctx auto` remembers its answer on discrete cards under Windows.** The saved context was never used again when
