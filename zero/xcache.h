@@ -1309,9 +1309,10 @@ struct XCache {
     }
   }
   // ARC_XDEEP=auto, the default on discrete cards: a deep prefetch of X only where more of its missing experts
-  // come from the SSD than a staging half holds. A plain one reads that many ahead itself and copies only the experts the routing chose, so up to there the
-  // deep one saves no SSD wait and copies the others for nothing: an A770 with 79 % of Inkling's experts cached and the
-  // rest in RAM copied 9,061 records for three 4K prompts against 1,413, and ran 20 % slower (#125, 2026-12-16).
+  // come from the SSD than a staging half holds. A plain one reads that many ahead itself and copies only the
+  // experts the routing chose, so up to there the deep one saves no SSD wait and copies the others for nothing:
+  // an A770 with 79 % of Inkling's experts cached and the rest in RAM copied 9,061 records for three 4K prompts against
+  // 1,413, and ran 20 % slower (#125, 2026-12-16).
   // Asked before each prefetch, as the RAM tier fills during the first prompt. A layer prefetched for an earlier chunk
   // keeps what it has. Unset: the rule on discrete cards, always deep on iGPUs (not measured there); =1: always deep
   bool deep_pays(int X) const {
