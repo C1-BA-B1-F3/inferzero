@@ -90,8 +90,16 @@ That property is what every speed change is held to:
   - With the rule: deep only if more of the layer's missing experts must come from the SSD than one staging half holds,
     asked for each layer run. Else the plain prefetch, which copies only the experts the routing chose. Generation's
     copies on the copy engine stay, which `ARC_XCOPY=0` turns off too.
-  - It changes when an expert arrives, not the result. Not run on a GPU yet, and its speed is not measured. Memory:
-    none.
+  - What it should give there, from the same A770 with the deep prefetch off by `ARC_XDEEP_MIN=1000000` (the rule itself
+    not run yet; the second and third prompt of each run, runs in turns):
+
+    | | 4K prompt, tok/s | tg300, tok/s |
+    |---|---:|---:|
+    | default, first and last run | 1,017 / 1,016 and 980 / 988 | 40.19 and 40.68 |
+    | `ARC_XDEEP_MIN=1000000`, two runs | 1,256 / 1,257 and 1,288 / 1,283 | 40.84 and 38.94 |
+    | `ARC_XCOPY=0` | 1,269 / 1,269 | 40.96 |
+
+  - It changes when an expert arrives, not the result. Not run on a GPU yet. Memory: none.
 - **2026-12-16, the encoders' attention on the shared layer, with an XMX form (`ARC_VIT_ATTN_XMX=1`, opt-in), and packed
   operands for both XMX forms** (`zero/gemm/strategies/vit_attn.h`, `zero/kernels/vit_x.cl`; Core Ultra 5 125H, the DPAS
   emulated: no speed here)
