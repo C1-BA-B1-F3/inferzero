@@ -99,6 +99,19 @@ That property is what every speed change is held to:
     | `ARC_XDEEP_MIN=1000000`, two runs | 1,256 / 1,257 and 1,288 / 1,283 | 40.84 and 38.94 |
     | `ARC_XCOPY=0` | 1,269 / 1,269 | 40.96 |
 
+  - A B580 disagrees (#123, Qwen4 GSQ-RCO IQ3_S, `ARC_FN_PRECISE=0`, 55 % of the experts on the card, the whole expert
+    file in RAM after the first prompt, so the rule would choose the plain prefetch; the second and third 16K prompt of
+    each run, runs in turns). The deep prefetch off costs it 11 %:
+
+    | | 16K prompt, tok/s |
+    |---|---:|
+    | default, first and last run | 2,107.7 / 2,108.3 and 2,100.6 / 2,101.8 |
+    | `ARC_XDEEP_MIN=1000000`, two runs | 1,874.6 / 1,877.8 and 1,818.2 / 1,873.6 |
+    | `ARC_XCOPY=0` | 1,875.6 / 1,879.3 |
+
+  - Records copied to the card over three prompts, deep against plain: the A770 6.4 times as many, the B580 2.2 times
+    (36,846 against 16,966). So about 16 % of the A770's deep copies were needed and about 46 % of the B580's. That is
+    the likely reason, not a proven one: the model, the record size and the cards differ too. Hence no default.
   - It changes when an expert arrives, not the result. Not run on a GPU yet. Memory: none.
 - **2026-12-16, the encoders' attention on the shared layer, with an XMX form (`ARC_VIT_ATTN_XMX=1`, opt-in), and packed
   operands for both XMX forms** (`zero/gemm/strategies/vit_attn.h`, `zero/kernels/vit_x.cl`; Core Ultra 5 125H, the DPAS
