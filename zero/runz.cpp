@@ -2514,11 +2514,13 @@ static int run_main(int argc, char** argv) {
       eng.reset();
       eng.prof_clear();
       eng.profile = prof && r == runs - 1;
-      const uint64_t ab0 = gemm::act_bytes_n.load();
+      const uint64_t ab0 = gemm::act_bytes_n.load(), xc0 = eng.prompt_copies();
       auto t0 = std::chrono::steady_clock::now();
       eng.forward(bt.data(), bench_pp);
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       printf("pp%d run %d: %.1f ms  ->  %.1f tokens/s\n", bench_pp, r, ms, bench_pp / ms * 1000.0);
+      if (const uint64_t n = eng.prompt_copies() - xc0)
+        printf("  expert records copied to the card: %llu\n", (unsigned long long)n);
       // (ARC_LAUNCH_STATS: the planned products' activation bytes of the prompt, a pass of bench_pp rows; the last run's)
       if (zrt::launch_stats && r == runs - 1)
         printf("activation bytes: %llu a %d-row prompt (the planned products)\n",

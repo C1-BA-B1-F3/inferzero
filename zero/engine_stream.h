@@ -982,6 +982,8 @@
     return m;
   }
   // expert cache statistics (empty without streaming)
+  // (the expert records prompts copied to the card so far: the misses and a deep prefetch's)
+  uint64_t prompt_copies() const { return xc_ ? xc_->p_reads + xc_->pf_deep : 0; }
   std::string expert_stats() const {  // (+ host times, see stream_layer)
     if (!xc_) return "";
     const XCache& x = *xc_;
@@ -991,10 +993,13 @@
     char rate[48] = "";
     if (x.read_ms >= 1.0) snprintf(rate, sizeof rate, " (%.2f GB/s)", x.st.bytes_read / 1e6 / x.read_ms);
     snprintf(b, sizeof b,
-             "experts: generation %llu hits / %llu misses (%.1f %% hit) | prompt %llu cached, %llu read (%llu prefetched) | "
+             "experts: generation %llu hits / %llu misses (%.1f %% hit) | prompt %llu cached, %llu missed; copied to "
+             "the card %llu (%llu ahead, %llu deep prefetches), staged on the host %llu (%llu plain prefetches) | "
              "SSD %.2f GB in %.0f ms%s",
              (unsigned long long)x.hits, (unsigned long long)x.misses, 100.0 * x.hits / std::max<uint64_t>(1, x.hits + x.misses),
-             (unsigned long long)x.p_hits, (unsigned long long)x.p_reads, (unsigned long long)x.pf_reads,
+             (unsigned long long)x.p_hits, (unsigned long long)x.p_reads, (unsigned long long)prompt_copies(),
+             (unsigned long long)x.pf_deep, (unsigned long long)x.pf_deep_n, (unsigned long long)x.pf_host,
+             (unsigned long long)x.pf_host_n,
              x.st.bytes_read / 1e9, x.read_ms, rate);
     std::string r = b;
     if (x.st.ram_bytes()) {

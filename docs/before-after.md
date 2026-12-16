@@ -80,6 +80,18 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-16, the deep expert prefetch by a rule, opt-in (`ARC_XDEEP=auto`)** (`XCache::deep_pays`,
+  `zero/xcache.h`).
+  - Before (and still the default): from 2,048 tokens on, every missing expert of the next layer is copied to the card
+    while the current one runs. skipzx-lab's A770 (PCIe 3.0 x16, #125), Inkling 2 Mini UD-IQ4_XS, 79 % of the experts on
+    the card, the others in RAM, a 4K prompt: 987-999 tok/s, and 1,236 with `ARC_XCOPY=0` (+25 %). Records copied over
+    three prompts: 9,061 against 1,413. The kernels that run beside the copies are the slow ones: the NVFP4 gate 1,110
+    ms against 285, `decode_w8` 882 against 551.
+  - With the rule: deep only if more of the layer's missing experts must come from the SSD than one staging half holds,
+    asked for each layer run. Else the plain prefetch, which copies only the experts the routing chose. Generation's
+    copies on the copy engine stay, which `ARC_XCOPY=0` turns off too.
+  - It changes when an expert arrives, not the result. Not run on a GPU yet, and its speed is not measured. Memory:
+    none.
 - **2026-12-16, the encoders' attention on the shared layer, with an XMX form (`ARC_VIT_ATTN_XMX=1`, opt-in), and packed
   operands for both XMX forms** (`zero/gemm/strategies/vit_attn.h`, `zero/kernels/vit_x.cl`; Core Ultra 5 125H, the DPAS
   emulated: no speed here)

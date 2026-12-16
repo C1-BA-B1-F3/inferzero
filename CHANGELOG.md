@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`ARC_XDEEP=auto` (opt-in), for MoE models that do not fit in the card's memory:** long prompts copy a layer's
+  experts ahead only where it saves waiting for the SSD. With the rest of the experts in RAM, they then copy only those
+  the prompt uses.
+- **The `experts:` line counts copies to the card apart from records only staged on the host**, and `--bench-pp` prints
+  the copies of each run.
 - **`--ctx auto` remembers its answer on discrete cards under Windows.** The saved context was never used again when
   Windows' memory budget was below the card's memory, so every load worked it out anew.
 - **`pp_kit iattn` times a new form of Inkling 2's prompt attention** on cards with 16-lane XMX (the B-series, Xe3),

@@ -435,6 +435,7 @@ ARC_XCPU_GGUF	the expert cache and its file	no	docs	stays hidden: test / log / p
 ARC_XCPU_KCOPY	the expert cache and its file	no	kind	decide after the owners' check: the default once a B60 / B70 hashes it equal to =0
 ARC_XCPU_Q2	the expert cache and its file	no	user	stays: a user option
 ARC_XCPU_THREADS	the expert cache and its file	no	docs	registry row
+ARC_XDEEP	the expert cache and its file	no	docs	opt-in (auto, bit for bit by design, no speed measured): a prompt loads a whole layer's missing experts ahead only where more come from the SSD than a staging half holds
 ARC_XDEEP_MIN	the expert cache and its file	no	docs	registry row
 ARC_XFILL_OOM_TEST	tests	no	none	stays hidden: test / log / profile
 ARC_XHIST	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile

@@ -209,7 +209,10 @@ struct XCache {
   char* verify_buf_[2] = {};  // (ARC_XVERIFY: one record from the GPU, one from the file; stage_rec bytes each)
   uint64_t cache_bytes = 0, stage_bytes = 0;
   // statistics (generation / verification lookups; prompt lookups separately)
-  uint64_t hits = 0, misses = 0, p_hits = 0, p_reads = 0, pf_reads = 0, rounds = 0;
+  uint64_t hits = 0, misses = 0, p_hits = 0, p_reads = 0, rounds = 0;
+  // (prompts' prefetches: records a deep one copied to the card; records a plain one staged on the host, of which
+  //  ensure() copies those the routing chose, counted in p_reads; how many layer runs took each)
+  uint64_t pf_deep = 0, pf_host = 0, pf_deep_n = 0, pf_host_n = 0;
   std::vector<uint8_t> fresh_;  // key -> read by a deep prefetch, not used since (see ensure)
   SegmentOrder seg;             // (the engine begins and ends a layer-major prompt's segments)
   double read_ms = 0, wait_ms = 0;
@@ -1231,7 +1234,7 @@ struct XCache {
       todo.push_back({e, P.addr[sl]});
     }
     if (todo.empty()) return;
-    pf_reads += todo.size();
+    pf_deep += todo.size(), ++pf_deep_n;
     const int h = X % 2;
     wait_ens(0);
     wait_ens(1);
@@ -1305,13 +1308,32 @@ struct XCache {
       settle_pf(false);  // (complement mode: its demotions not waited for, their records left unused)
     }
   }
+  // ARC_XDEEP=auto: a deep prefetch of X only where more of its missing experts come from the SSD than a staging half
+  // holds. A plain one reads that many ahead itself and copies only the experts the routing chose, so up to there the
+  // deep one saves no SSD wait and copies the others for nothing: an A770 with 79 % of Inkling's experts cached and the
+  // rest in RAM copied 9,061 records for three 4K prompts against 1,413, and ran 20 % slower (#125, 2026-12-16).
+  // Asked before each prefetch, as the RAM tier fills during the first prompt. A layer prefetched for an earlier chunk
+  // keeps what it has. Unset: always deep, as before
+  bool deep_pays(int X) const {
+    static const bool by_rule = [] {
+      const char* e = getenv("ARC_XDEEP");
+      return e && !strcmp(e, "auto");
+    }();
+    if (!by_rule || X < 0 || X >= NL || pool_of[X] < 0) return true;
+    if (pf_.joinable() && pf_layer_ == X) return true;  // (a deep one runs: prefetch_deep leaves it alone)
+    if (stage_layer[X % 2] == X) return false;          // (staged already: prefetch leaves it alone)
+    int ssd = 0;
+    for (int e = lo_; e < hi_; ++e) ssd += where[(size_t)X * NE + e] < 0 && !st.ram_has(X, e);
+    return ssd > S;
+  }
   // (the staging half of X is free: the copies out of it were queued before the sync of the current layer)
   // tokens: how many go through X before the layer after it. A deep prefetch reads every missing expert of X, so it
   // waits for enough of them (ARC_XDEEP_MIN, 2048) that nearly all get used: 808 tokens (8080 routes over 512
   // experts) left about a quarter of the experts it read unused.
+  // ARC_XDEEP=auto (opt-in): deep_pays() decides too, each time.
   void prefetch(int X, int tokens) {
     static const int deep_min = getenv("ARC_XDEEP_MIN") ? atoi(getenv("ARC_XDEEP_MIN")) : 2048;
-    if (deep_on() && last_l >= 0 && tokens >= deep_min) { prefetch_deep(X); return; }
+    if (deep_on() && last_l >= 0 && tokens >= deep_min && deep_pays(X)) { prefetch_deep(X); return; }
     join();
     if (X < 0 || X >= NL || pool_of[X] < 0) return;
     const int h = X % 2;
@@ -1329,7 +1351,7 @@ struct XCache {
       stage_e[h].push_back(e);
     }
     if (pf_reqs_.empty()) return;
-    pf_reads += pf_reqs_.size();
+    pf_host += pf_reqs_.size(), ++pf_host_n;
     if (!comp()) st.reserve(X, stage_e[h]);  // (their RAM tier records taken here, in order: the thread takes none)
     start_read();
   }

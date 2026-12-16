@@ -541,6 +541,10 @@ struct ExpertStore {
     char* m = ram_rec_[(size_t)l * n_expert + e].load(std::memory_order_acquire);
     return m && m != kPending ? m : nullptr;
   }
+  // (the same question for a prefetch's choice: also true for a record another read is bringing in)
+  bool ram_has(int l, int e) const {
+    return ram_rec_ && ram_rec_[(size_t)l * n_expert + e].load(std::memory_order_acquire) != nullptr;
+  }
 
   // ---- the tier as the GPU cache's complement (ARC_XTIER_COMP, issue #133; the default since 2026-12-04, =0 off:
   // StealthDrifter's B580 35B, 35 requests, the SSD 815 -> 215 GB). Without it (=0) the tier keeps the
