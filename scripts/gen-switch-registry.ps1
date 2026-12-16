@@ -281,7 +281,7 @@ $overrides["INK_F32SG"] = "catalog: the kind's (ink_f32sg); retire with ink_mm_f
 # (design-step-waits step 1: ARC_XCPU's rows by the copy kernel, opt-in until a B60 / B70's hashes; the Researcher)
 $overrides["XCPU_KCOPY"] = "decide after the owners' check: the default once a B60 / B70 hashes it equal to =0"
 # (issue #133: the RAM tier as the GPU cache's complement, the default since 2026-12-04; =0 the old tier)
-$overrides["XDEEP"] = "opt-in (auto, bit for bit by design, no speed measured): a prompt loads a " +
+$overrides["XDEEP"] = "auto is the default on discrete cards (2026-12-16), =1 always deep: a prompt loads a " +
   "whole layer's missing experts ahead only where more come from the SSD than a staging half holds"
 $overrides["XHOST"] = "opt-in everywhere (bit for bit): an A770 +13 % tg at 72 % cached, a B60 flat; " +
   "more owners to measure, then a default where it wins"

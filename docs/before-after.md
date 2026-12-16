@@ -80,10 +80,10 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
-- **2026-12-16, the deep expert prefetch by a rule, opt-in (`ARC_XDEEP=auto`)** (`XCache::deep_pays`,
-  `zero/xcache.h`).
-  - Before (and still the default): from 2,048 tokens on, every missing expert of the next layer is copied to the card
-    while the current one runs. skipzx-lab's A770 (PCIe 3.0 x16, #125), Inkling 2 Mini UD-IQ4_XS, 79 % of the experts on
+- **2026-12-16, the deep expert prefetch by a rule (`ARC_XDEEP=auto`), the default on discrete cards**
+  (`XCache::deep_pays`, `zero/xcache.h`).
+  - Before (`ARC_XDEEP=1`, and still the default on iGPUs, not measured there): from 2,048 tokens on, every missing
+    expert of the next layer is copied to the card while the current one runs. skipzx-lab's A770 (PCIe 3.0 x16, #125), Inkling 2 Mini UD-IQ4_XS, 79 % of the experts on
     the card, the others in RAM, a 4K prompt: 987-999 tok/s, and 1,236 with `ARC_XCOPY=0` (+25 %). Records copied over
     three prompts: 9,061 against 1,413. The kernels that run beside the copies are the slow ones: the NVFP4 gate 1,110
     ms against 285, `decode_w8` 882 against 551.
