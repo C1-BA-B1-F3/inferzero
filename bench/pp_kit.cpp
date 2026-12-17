@@ -210,12 +210,14 @@ static bool gdn_part(ClRt& cl, bool emu) {
 #include "pp_kit_iattn.h"
 #include "pp_kit_attn.h"
 #include "pp_kit_vit.h"
+#include "pp_kit_kq.h"
 
 int main(int argc, char** argv) {
   const std::string what = argc > 1 ? argv[1] : "all";
+  if (what == "kq") return kq_part() ? 0 : 1;  // (the CPU alone: no GPU opened)
   if (what != "gdn" && what != "moe" && what != "ink" && what != "iattn" && what != "attn" && what != "vit" &&
       what != "all") {
-    printf("usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all]\n"
+    printf("usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all|kq]\n"
            "It takes the first Intel GPU; ZE_AFFINITY_MASK=N takes another (a number with no GPU ends in a crash of "
            "the driver)\n");
     return 2;
