@@ -601,7 +601,7 @@
   //  launch counts them: nw weights of N rows, the rotated int8 weight and its scales (a column's, H8R; a superblock's,
   //  per-256), the rotated int8 activations and theirs, the output (read too, a > 0). Logging only)
   void xw_launch_bytes(uint64_t M, uint64_t N, uint64_t kp, int nw, int a) {
-    const uint64_t sc = h8_row() ? 4 : (kp / 256) * 4;
+    const uint64_t sc = h8_row() ? 4 : (kp / (h8_sb_w64() ? 64 : 256)) * 4;
     launch_bytes(nw * N * (kp + sc) + M * (kp + sc) + M * N * 4 * (a ? 2 : 1), 2ull * nw * M * N * kp, true);
   }
   // gate and up in one launch (-DXW_GU): N output columns, the sub-grid of xw_run with NC / 2 output groups a sub-group
@@ -1080,6 +1080,178 @@
       xw_piece(name, wq, hh, h8_aq_, h8_asc_, Mp, N, K, C, ldc, c_off, sp == 0 ? a : 1, xw_rg(Mp), nsb * sp / splits,
                nsb * (sp + 1) / splits, wgy, pack);
     return true;
+  }
+  // ---- H8 SB (gemm.cl's QTYPE 110: a float scale a superblock for each column and each token) on the wide 8-lane XMX
+  //      tile: gemm_xw8.cl -DXW_SB's gemm_xw8_sb, the plain loop. ARC_H8_SB=1 (ARC_H8=1) with ARC_GEMM_XW_SB=1:
+  //      opt-in, checked once at start against gemm.cl's QTYPE 110 (xw_sb_check); a difference or a build that fails
+  //      leaves the prompt GEMMs as they are. ARC_GEMM_XW_SB_TM=16 / 32: tokens a sub-group (32 by default).
+  bool xw_sb_ = false;
+  bool xw_sb_wanted() const {
+    static const bool e = getenv("ARC_GEMM_XW_SB") && atoi(getenv("ARC_GEMM_XW_SB")) != 0;
+    return e && h8_ && !h8_row() && xw_lanes() == 8 && (xmx_ || xw_try());
+  }
+  int xw_sb_tm() const {
+    static const int e = getenv("ARC_GEMM_XW_SB_TM") ? atoi(getenv("ARC_GEMM_XW_SB_TM")) : 0;
+    return e == 16 || e == 32 ? e : 32;
+  }
+  // (ARC_GEMM_XW_SB_NC=1 / 2: column groups a sub-group; ARC_GEMM_XW_SB_WGX=1 / 2 / 4: column sub-groups a work-group)
+  int xw_sb_nc() const {
+    static const int e = getenv("ARC_GEMM_XW_SB_NC") ? atoi(getenv("ARC_GEMM_XW_SB_NC")) : 0;
+    return e == 1 || e == 2 ? e : 1;
+  }
+  int xw_sb_wgx() const {
+    static const int e = getenv("ARC_GEMM_XW_SB_WGX") ? atoi(getenv("ARC_GEMM_XW_SB_WGX")) : 0;
+    // (2 by default, as the 140T preset's H8R: 4 measured ~3 % faster in two runs and was the setting of the two runs
+    //  in which this GPU went 15x slower on every kernel (2026-12-22), so it is not the default)
+    return e == 1 || e == 2 || e == 4 ? e : 2;
+  }
+  cl_kernel xw_sb_kernel(int tm, int nc, int wgx) {
+    const bool w64 = h8_sb_w64();  // (a scale a 64 values: gemm_xw8_sb64, ARC_H8_SB_W64=1)
+    return kernel("xw8", std::string(xw_grf256() ? "-cl-intel-256-GRF-per-thread " : "") + "-DXW_SB" +
+                            (w64 ? " -DXW_SB_W64" : "") + " -DXW_TM=" + std::to_string(tm) + " -DXW_NC=" +
+                            std::to_string(nc) + (wgx > 1 ? " -DXW_WGX=" + std::to_string(wgx) : std::string()) +
+                            (!cl_.xmx ? " -DXW_EMU" : "") + xw_pf_defs(),
+                  w64 ? "gemm_xw8_sb64" : "gemm_xw8_sb");
+  }
+  // one piece [s0, s1) of K over all N columns: a sub-group of 8 lanes, XW_TM tokens x 16 columns
+  void xw_sb_run(const char* name, cl_mem wq, cl_mem wh, cl_mem aq, cl_mem asc, int M, int N, int K, cl_mem C, int ldc,
+                 int c_off, int a, int rgroup, int s0, int s1, int wgy, int tm, int nc) {
+    int wgx = xw_sb_wgx();
+    while (wgx > 1 && (N / (16 * nc)) % wgx) wgx /= 2;
+    // (a work-group of at most 32 sub-groups at 256 registers, 64 at 128: as xw_run)
+    const int cap = xw_grf256() ? 32 : 64;
+    while (wgx * wgy > cap && wgy > 1) wgy /= 2;
+    cl_kernel k = xw_sb_kernel(tm, nc, wgx);
+    size_t gws[2] = {(size_t)8 * (N / (16 * nc)) * (M / tm / wgy), (size_t)wgy}, lws[2] = {(size_t)8 * wgx, (size_t)wgy};
+    set_args(k, 0, wq, wh, aq, asc, C, M, N, K, ldc, c_off, a, rgroup, s0, s1);
+    xw_launch_bytes(M, N, (uint64_t)(s1 - s0) * 256, 1, a);
+    run(name, k, 2, gws, lws);
+  }
+  // h8_matmul's GEMM through gemm_xw8_sb, with gemm.cl's split-K pieces and row groups; false: a shape it does not
+  // take (the old kernel runs it)
+  bool xw_matmul_sb(const char* name, cl_mem wq, cl_mem hh, int Mp, int N, int K, cl_mem C, int ldc, int c_off, int a) {
+    const int tm = xw_sb_tm(), nc = xw_sb_nc();
+    if (Mp % tm || N % (16 * nc) || K % 256) return false;
+    static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
+    const int nsb = K / 256, splits = h8_splits(K, a);
+    int wgy = 1;
+    while (wgy < wgy_max && (Mp / tm) % (wgy * 2) == 0) wgy *= 2;
+    for (int sp = 0; sp < splits; ++sp)
+      xw_sb_run(name, wq, hh, h8_aq_, h8_asc_, Mp, N, K, C, ldc, c_off, sp == 0 ? a : 1, xw_rg(Mp), nsb * sp / splits,
+                nsb * (sp + 1) / splits, wgy, tm, nc);
+    return true;
+  }
+  void xw_sb_init() {
+    if (!xw_sb_wanted()) return;
+    if (h8_sb_w64()) {
+      // (a scale a 64 values: gemm.cl's QTYPE 110 has one a superblock, so there is nothing to check it against; the
+      //  end-to-end KL / logit error is the measure, ARC_H8_SB_W64=1)
+      xw_sb_ = true;
+      zlog::eprintf("inferzero: the H8 GEMMs (per-256 activations, a weight scale a 64 values) on XMX with %d x %d tiles "
+                    "(gemm_xw8_sb64, 8 lanes; not checked: no gemm.cl form of it)\n",
+                    xw_sb_tm(), 16 * xw_sb_nc());
+      return;
+    }
+    xw_sb_ = xw_sb_check();
+    if (xw_sb_)
+      zlog::eprintf("inferzero: the H8 GEMMs (per-256 scales) on XMX with %d x %d tiles (gemm_xw8_sb, 8 lanes, results "
+                    "checked bit for bit)\n",
+                    xw_sb_tm(), 16 * xw_sb_nc());
+    else
+      zlog::eprintf("inferzero: ARC_GEMM_XW_SB: gemm_xw8_sb differs from gemm.cl or does not build: the prompt GEMMs "
+                    "stay as they are\n");
+  }
+  // gemm_xw8_sb against gemm.cl's QTYPE 110 on random data, bit for bit: store, split-K pieces, add and the fused
+  // SwiGLU, two row-group shapes
+  bool xw_sb_check() {
+    zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
+    uint32_t seed = 4242;
+    auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
+    auto rndf = [&](float lo, float span) { return lo + (float)(rnd() % 10000) * (span / 10000.0f); };
+    std::string bad;
+    std::vector<cl_mem> bufs;
+    struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
+    cl_.soft_fail = true;
+    bool built = true;
+    try {
+      const int tm = xw_sb_tm(), nc = xw_sb_nc();
+      std::vector<std::array<int, 3>> shapes = {{3 * tm, 32, 2048}, {2 * tm, 48, 2048}, {2 * tm, 128, 4096}};
+      for (const auto& sh : shapes) {
+        if (sh[1] % (16 * nc)) continue;  // (a width the tile does not take)
+        const int M = sh[0], N = sh[1], K = sh[2], nsb = K / 256, ng = N / 16, ldc = N + 32, coff = 16;
+        std::vector<uint32_t> wq((size_t)ng * nsb * 4 * 256), wh((size_t)ng * nsb * 16);
+        for (auto& v : wq) v = rnd();
+        for (auto& v : wh) {
+          const float f = rndf(0.001f, 0.01f);
+          memcpy(&v, &f, 4);
+        }
+        std::vector<int8_t> aq((size_t)M * K);
+        for (auto& v : aq) v = (int8_t)(rnd() >> 24);
+        std::vector<float> asc((size_t)nsb * M), c0((size_t)M * ldc);
+        for (auto& v : asc) v = 0.02f * std::pow(10.0f, -rndf(0.0f, 3.0f));
+        for (auto& v : c0) v = rndf(-2.0f, 4.0f);
+        cl_mem bq = buf(wq.size() * 4, wq.data()), bh = buf(wh.size() * 4, wh.data()), ba = buf(aq.size(), aq.data()),
+               bs = buf(asc.size() * 4, asc.data()), bb = buf((size_t)(K / 16) * M * 2), bc = buf(c0.size() * 4);
+        bufs.insert(bufs.end(), {bq, bh, ba, bs, bb, bc});
+        for (int mode = 0; mode < 4; ++mode) {  // store, split-K pieces, add, fused SwiGLU
+          const int acc = mode == 2 ? 1 : mode == 3 ? 2 : 0, pieces = mode == 1 ? 3 : 1;
+          for (int wgy : {1, 2}) {
+            if ((M / tm) % wgy) continue;
+            std::vector<float> out[2];
+            for (int x = 0; x < 2; ++x) {
+              CL_CHECK(clEnqueueWriteBuffer(cl_.queue, bc, CL_TRUE, 0, c0.size() * 4, c0.data(), 0, nullptr, nullptr));
+              for (int sp = 0; sp < pieces; ++sp) {
+                const int s0 = nsb * sp / pieces, s1 = nsb * (sp + 1) / pieces, ac = sp == 0 ? acc : 1, rg = 2;
+                if (x == 0) {  // (16 tokens a sub-group, gemm.cl's QTYPE 110 on DP4a)
+                  cl_kernel k = gemm_kernel(110, false, 0, 1, 16);
+                  size_t gws[2] = {(size_t)N * (M / 16), 1}, lws[2] = {16, 1};
+                  set_args(k, 0, bq, bh, ba, bs, bb, bc, M, N, K, ldc, coff, ac, rg, s0, s1);
+                  run("xw_sb_check", k, 2, gws, lws);
+                } else {
+                  xw_sb_run("xw_sb_check", bq, bh, ba, bs, M, N, K, bc, ldc, coff, ac, rg, s0, s1, wgy, tm, nc);
+                }
+              }
+              out[x].resize(c0.size());
+              CL_CHECK(clEnqueueReadBuffer(cl_.queue, bc, CL_TRUE, 0, out[x].size() * 4, out[x].data(), 0, nullptr, nullptr));
+            }
+            bool sane = false;  // (finite, and some output changed: else the comparison proves nothing)
+            for (size_t i = 0; i < c0.size(); ++i) {
+              if (!std::isfinite(out[0][i])) { sane = false; break; }
+              sane = sane || out[0][i] != c0[i];
+            }
+            if (!sane || memcmp(out[0].data(), out[1].data(), c0.size() * 4)) {
+              size_t diff = 0;
+              static const bool diag = getenv("ARC_GEMM_XW_DIAG") && atoi(getenv("ARC_GEMM_XW_DIAG")) != 0;
+              int shown = 0;
+              for (size_t i = 0; i < c0.size(); ++i) {
+                const bool d = memcmp(&out[0][i], &out[1][i], 4) != 0;
+                diff += d;
+                if (d && diag && shown < 6) {
+                  int32_t a, b;
+                  memcpy(&a, &out[0][i], 4), memcpy(&b, &out[1][i], 4);
+                  zlog::eprintf("inferzero: ARC_GEMM_XW_DIAG %dx%d mode %d wgy %d: row %zu col %zu: gemm.cl %.9g gemm_xw8_sb "
+                                "%.9g (C before %.9g, %d ulp)\n",
+                                M, N, mode, wgy, i / ldc, i % ldc, out[0][i], out[1][i], c0[i], b - a);
+                  ++shown;
+                }
+              }
+              bad += " " + std::to_string(M) + "x" + std::to_string(N) + "/" +
+                     (mode == 0 ? "store" : mode == 1 ? "split" : mode == 2 ? "add" : "swiglu") + "/wgy" +
+                     std::to_string(wgy) + "(" + std::to_string(diff) + " differ)";
+            }
+          }
+        }
+      }
+    } catch (const zrt::GpuWaitError&) {
+      for (cl_mem& b : bufs) free_buf(b);
+      throw;
+    } catch (const std::exception& e) {
+      built = false;
+      bad += std::string(" build: ") + e.what();
+    }
+    for (cl_mem& b : bufs) free_buf(b);
+    if (!bad.empty()) zlog::eprintf("inferzero: gemm_xw8_sb check:%s\n", bad.c_str());
+    return built && bad.empty();
   }
   void xw_init() {
     if (!xw_wanted()) return;

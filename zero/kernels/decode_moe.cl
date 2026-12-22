@@ -1246,6 +1246,10 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #pragma unroll
         for (int mg = 0; mg < RG_TH; mg += RG_TP) {
           uint aw[RG_TP];
+#if RG_MIN
+          const float rgm_Alo = dl * (float)a0, rgm_Ahi = d * (float)b0;
+          const float rgm_Blo = dmin * (float)mn0;
+#endif
 #pragma unroll
           for (int q = 0; q < RG_TP; ++q)
             aw[q] = intel_sub_group_block_read((__global const uint*)(aqp + (size_t)RG_S(tokl, h0 + mg + q) * K + s * 256 + j * 64));
@@ -1274,8 +1278,8 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
             sa += intel_sub_group_shuffle_xor(sa, 2);
             sa += intel_sub_group_shuffle_xor(sa, 4);
             const int slo = RG_B(sa, 0), shi = RG_B(sa, 8);
-            const float tlo = dl * (float)(c0[q] * a0) - dmin * (float)(mn0 * slo);
-            const float thi = d * (float)(c1[q] * b0) - dmin * (float)(hm0 * shi);
+            const float tlo = rgm_Alo * (float)c0[q] - rgm_Blo * (float)slo;
+            const float thi = rgm_Ahi * (float)c1[q] - dmin * ((float)hm0 * (float)shi);
             res[ps][m] = fma(RG_S(avl, h0 + m), tlo, fma(RG_S(avh, h0 + m), thi, res[ps][m]));
 #elif defined(RG_IMUL)
             const int plo = c0[q] * (short)a0, phi = c1[q] * (short)b0;

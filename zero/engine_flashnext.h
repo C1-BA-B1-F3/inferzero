@@ -335,14 +335,17 @@
         }
       };
       // (ARC_HC_DOWN2: both passes in one launch, where the norm made the residual's rows: gemm/strategies/mixer.h)
-      const int dform = nres && npass == 2 ? hc_down2_form(down, Mp) : 0;
+      // (a two-pass model (q2mm_): the residual's rows lie behind the values' in aq_ / asc_, as the tile GEMM's second
+      //  pass reads them, so the one launch takes them there too)
+      const int dform = (nres && npass == 2) || q2mm_ ? hc_down2_form(down, Mp) : 0;
       int* dstate = dform ? &hc_down2_state_[dform] : nullptr;
       cl_kernel kd = dform && *dstate >= 0 ? hc_down2_kernel(dform) : nullptr;
       if (dform && !kd) *dstate = -1;
       if (kd) {
         std::optional<zrt::LaunchReal> dreal;  // (the first use's check, for real under runz --spill-dry)
         if (!*dstate) dreal.emplace();
-        hc_down2(kd, dform, down, Mp, aq_, asc_, hc_gate_, from(hc_gate_, gq), hc_lo_, LD);
+        hc_down2(kd, dform, down, Mp, aq_, asc_, q2mm_ ? from(aq_, q2_aq_) : hc_gate_,
+                 q2mm_ ? from(asc_, q2_sc_) : from(hc_gate_, gq), hc_lo_, LD);
         if (!*dstate) hc_down2_first_use(dform, Mp, hc_lo_, LD, down_two);
       } else {
         down_two();

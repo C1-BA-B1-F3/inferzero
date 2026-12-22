@@ -654,6 +654,11 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #if HAS_MIN
       // per-16 activation sums as int (shuffling 16-bit values is emulated and slow)
       int b0[TMV], b1[TMV], b2[TMV], b3[TMV];
+#if SC32
+      // (103: a 32-block's min in both of its 16-halves, decode.cl's W8_MINS form of Q4_K / Q5_K; the epilogue's two
+      //  products of a half are then one, mn0 * (b0 + b1): the same integer sums)
+      int b01[TMV], b23[TMV];
+#endif
 #pragma unroll
       for (int v = 0; v < TMV; ++v) {
 #ifdef MOE_TILES  // (moe_quant -DMSUM's [K / 64][M][4]: the lane's slot's four sums in one 8-byte read)
@@ -667,6 +672,10 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
         b1[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 1) * M + m0 + 16 * v);
         b2[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 2) * M + m0 + 16 * v);
         b3[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 3) * M + m0 + 16 * v);
+#endif
+#if SC32
+        b01[v] = b0[v] + b1[v];
+        b23[v] = b2[v] + b3[v];
 #endif
       }
 #endif
@@ -839,8 +848,14 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #elif defined(ACT32)
         tq[m] = fma(BCAST(avl[m / 16], m % 16), (float)plo, fma(BCAST(avh[m / 16], m % 16), (float)phi, tq[m]));
 #if HAS_MIN
+#if SC32
+        // (103: mn0 == mn1 and mn2 == mn3, the 32-block's min in both halves: one product a half, two shuffles less)
+        const int mlo = MULMIN(BCAST(b01[m / 16], m % 16), mn0);
+        const int mhi = MULMIN(BCAST(b23[m / 16], m % 16), mn2);
+#else
         const int mlo = MULMIN(BCAST(b0[m / 16], m % 16), mn0) + MULMIN(BCAST(b1[m / 16], m % 16), mn1);
         const int mhi = MULMIN(BCAST(b2[m / 16], m % 16), mn2) + MULMIN(BCAST(b3[m / 16], m % 16), mn3);
+#endif
         tmn[m] = fma(BCAST(avl[m / 16], m % 16), (float)mlo, fma(BCAST(avh[m / 16], m % 16), (float)mhi, tmn[m]));
 #endif
 #else

@@ -1139,9 +1139,16 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
     for (int e0 = 0; e0 < NE; e0 += G) {
       if (only_e0 >= 0 && e0 != only_e0) continue;
       if ((!w8i || chk) && (what & 1)) {  // (the decoding tile has no decode_w8 before it; its check's reference has)
-        if (xc_)
+        if (xc_) {
+          // (a trace: which matrix, group and pass decode_w8_x is asked for, ARC_MOE_XTRACE=1)
+          static const bool xtrace = getenv("ARC_MOE_XTRACE") && atoi(getenv("ARC_MOE_XTRACE")) != 0;
+          static int said_x = 0;
+          if (xtrace && said_x < 12)
+            zlog::eprintf("inferzero: decode_w8_x: part %d i %d e0 %d G %d N %d K %d what %d Mp %d\n", part, i, e0, G, N, K,
+                          what, Mp),
+                ++said_x;
           decode_w8_x(L, i, e0, G, N, K, nv16g ? " -DW8_NV16" : dmin ? " -DW8_MINS" : "");
-        else
+        } else
           decode_w8(L.ex_sub[i][e0 / G], L.ex_type[i], G * N, K, moe_wq_, moe_wh_, false, dmin);
       }
       if (!(what & 2)) continue;

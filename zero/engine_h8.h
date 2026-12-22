@@ -81,7 +81,7 @@
     // (never with the NPU: its shares copy a weight (N.gate = L.gate) over the same buffers, so the in-place conversion
     //  ran twice on the shared rows, and the NPU read its own rows as W8 after they had become H8; kernel audit 2026-11-03)
     // (p140_: the Arc 140T preset; h8_auto_: the default on discrete cards for Qwen dense models; zero/xe2/engine_xe2.h)
-    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && !q2mm_ && !npu_wanted();
+    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && !npu_wanted();
     if (h8_ && h8_float()) {
       h8f_off_ = (size_t)max_chunk * aq_max_k();
       h8f_defs_ = " -DH8F=" + std::to_string(h8f_off_);
@@ -131,8 +131,9 @@
       h8_asc2_ = buf(M * (size_t)(maxK / 256) * 4);
     }
     if (h8_row()) return;
-    for (int r = 0; r < kRoles; ++r)  // (a role's H8 scales: N * K / 256 floats, an eighth of its W8 header at most)
-      if (stage_need_h_[r]) stage_hh_[r] = buf(stage_hh_bytes_[r] = stage_need_h_[r] / 8 + 64);
+    // (a role's H8 scales: N * K / 256 floats, an eighth of its W8 header at most; four times that with a scale a 64)
+    for (int r = 0; r < kRoles; ++r)
+      if (stage_need_h_[r]) stage_hh_[r] = buf(stage_hh_bytes_[r] = stage_need_h_[r] / 8 * (h8_sb_w64() ? 4 : 1) + 64);
   }
   cl_kernel h8_kernel(int hb, int src, const char* name) {
     return kernel("h8", "-DHB=" + std::to_string(hb) + (src ? " -DSRC=" + std::to_string(src) : std::string()), name);
@@ -235,6 +236,36 @@
     int N = w.N, K = w.K;
     set_args(k, 0, wq, wh, hh, N, K);
     size_t gws[2] = {(size_t)N * (hb / 4), (size_t)(K / hb)}, lws[2] = {(size_t)hb / 4, 1};
+    run("h8_weights", k, 2, gws, lws);
+  }
+  // H8 SB (per-256 scales): the rotation in registers (h8.cl h8sb_weights / h8sb_act), as H8R's kernels; the older
+  // kernels with the local-memory stages, h8_weights / h8_act, with ARC_H8_SB_REG=0. The same values in another
+  // addition order.
+  static bool h8_sb_reg() {
+    static const bool on = !getenv("ARC_H8_SB_REG") || atoi(getenv("ARC_H8_SB_REG")) != 0;
+    return on;
+  }
+  static bool h8_sb_reg_act() {
+    static const bool on = getenv("ARC_H8_SB_REG_ACT") ? atoi(getenv("ARC_H8_SB_REG_ACT")) != 0 : h8_sb_reg();
+    return on;
+  }
+  static bool h8_sb_reg_w() {
+    static const bool on = getenv("ARC_H8_SB_REG_W") ? atoi(getenv("ARC_H8_SB_REG_W")) != 0 : h8_sb_reg();
+    return on;
+  }
+  // (ARC_H8_SB_W64=1: the rotated weights with one scale a 64 values instead of a superblock, h8.cl -DH8SB_W64 and
+  //  gemm_xw8.cl -DXW_SB_W64's gemm_xw8_sb64; the scales' buffer four times the size. A smaller quantization error on
+  //  the rotated weights; the GEMM converts its sums every chunk instead of every superblock)
+  static bool h8_sb_w64() {
+    static const bool on = getenv("ARC_H8_SB_W64") && atoi(getenv("ARC_H8_SB_W64")) != 0;
+    return on;
+  }
+  void h8_weights_sb(const GpuWeight& w, cl_mem wq, cl_mem wh, cl_mem hh) {
+    if (!h8_sb_reg_w()) return h8_weights(w, wq, wh, hh);
+    const int hb = h8_block(w.K);
+    cl_kernel k = h8r_kernel(hb, w.gemm_qtype, "h8sb_weights", std::string(" -DROT_BYVAL") + (h8_sb_w64() ? " -DH8SB_W64" : ""));
+    set_args(k, 0, wq, wh, hh, w.K);
+    size_t gws[2] = {(size_t)w.N / 16 * 256, (size_t)(w.K / hb)}, lws[2] = {256, 1};
     run("h8_weights", k, 2, gws, lws);
   }
   // GEMMs in a row on the same input (q / k / v, gate / up, qkv / z) rotate it once (QUEUE 33.3): the caller holds an
@@ -508,6 +539,61 @@
       return;
     }
     if (h8_fsrc_) throw std::logic_error("h8_act: an f32 source without H8R");
+    if (getenv("ARC_H8_SB_CMP") && atoi(getenv("ARC_H8_SB_CMP")) != 0) {  // (a test: the two rotations' outputs side by side)
+      static cl_mem a2 = nullptr, s2 = nullptr;
+      static size_t a2_bytes = 0;
+      static int said = 0;
+      if ((size_t)Mp * K > a2_bytes) {
+        if (a2) free_buf(a2), free_buf(s2);
+        a2 = buf((size_t)Mp * K);
+        s2 = buf((size_t)Mp * (K / 256) * 4);
+        a2_bytes = (size_t)Mp * K;
+      }
+      cl_kernel ko = h8_kernel(hb, 0, "h8_act");
+      set_args(ko, 0, aq_, asc_, a32, a2, s2, M, KK);
+      size_t g3[3] = {(size_t)hb / 4, (size_t)Mp, (size_t)(K / hb)}, l3[3] = {(size_t)hb / 4, 1, 1};
+      run("h8_act_old", ko, 3, g3, l3);
+      cl_kernel kn = h8r_kernel(hb, 0, "h8sb_act");
+      set_args(kn, 0, aq_, asc_, a32, h8_aq_, h8_asc_, M, KK);
+      const size_t wg = 16 * (size_t)(K / hb);
+      size_t g1[1] = {wg * Mp}, l1[1] = {wg};
+      run("h8_act_new", kn, 1, g1, l1);
+      static int last_m = -1, last_k = -1;
+      if (said < 60 && Mp > 64 && (Mp != last_m || K != last_k)) {
+        ++said;
+        last_m = Mp, last_k = K;
+        std::vector<int8_t> va((size_t)Mp * K), vb((size_t)Mp * K);
+        std::vector<float> sa((size_t)Mp * (K / 256)), sb((size_t)Mp * (K / 256));
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, a2, CL_TRUE, 0, va.size(), va.data(), 0, nullptr, nullptr));
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, h8_aq_, CL_TRUE, 0, vb.size(), vb.data(), 0, nullptr, nullptr));
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, s2, CL_TRUE, 0, sa.size() * 4, sa.data(), 0, nullptr, nullptr));
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, h8_asc_, CL_TRUE, 0, sb.size() * 4, sb.data(), 0, nullptr, nullptr));
+        size_t dv = 0, ds = 0;
+        int maxd = 0;
+        double sr = 0, sz = 0, amax_old = 0, amax_new = 0;
+        for (size_t i = 0; i < va.size(); ++i) {
+          const int d = (int)va[i] - (int)vb[i];
+          if (d) ++dv, maxd = std::max(maxd, std::abs(d));
+        }
+        for (size_t i = 0; i < sa.size(); ++i) {
+          if (sa[i] != sb[i]) ++ds;
+          sr += sa[i], sz += sb[i];
+          amax_old = std::max(amax_old, (double)sa[i]), amax_new = std::max(amax_new, (double)sb[i]);
+        }
+        zlog::eprintf("inferzero: H8 SB rotation check %d (M %d K %d a32 %d): values %zu of %zu differ (max %d), scales %zu of "
+                      "%zu differ (mean old %.6g new %.6g, largest old %.6g new %.6g)\n",
+                      said, Mp, K, a32, dv, va.size(), maxd, ds, sa.size(), sr / sa.size(), sz / sb.size(), amax_old, amax_new);
+      }
+      return;
+    }
+    if (h8_sb_reg_act()) {  // (the rotation in registers, as h8r_act above: h8.cl h8sb_act)
+      cl_kernel k = h8r_kernel(hb, 0, "h8sb_act");
+      set_args(k, 0, aq_, asc_, a32, h8_aq_, h8_asc_, M, KK);
+      const size_t wg = 16 * (size_t)(K / hb);
+      size_t gws[1] = {wg * Mp}, lws[1] = {wg};
+      run("h8_act", k, 1, gws, lws);
+      return;
+    }
     cl_kernel k = h8_kernel(hb, 0, "h8_act");
     set_args(k, 0, aq_, asc_, a32, h8_aq_, h8_asc_, M, KK);
     size_t gws[3] = {(size_t)hb / 4, (size_t)Mp, (size_t)(K / hb)}, lws[3] = {(size_t)hb / 4, 1, 1};
@@ -555,15 +641,15 @@
     if (w.wq) {
       auto it = h8_res_.find(&w);
       if (it == h8_res_.end()) {
-        cl_mem h = buf((size_t)w.N * (w.K / 256) * 4);
-        h8_weights(w, w.wq, w.wh, h);
+        cl_mem h = buf((size_t)w.N * (w.K / (h8_sb_w64() ? 64 : 256)) * 4);
+        h8_weights_sb(w, w.wq, w.wh, h);
         it = h8_res_.emplace(&w, h).first;
       }
       wq = w.wq;
       hh = it->second;
       return 0;
     }
-    const size_t need = (size_t)w.N * (w.K / 256) * 4;
+    const size_t need = (size_t)w.N * (w.K / (h8_sb_w64() ? 64 : 256)) * 4;
     if (stage_hh_bytes_[w.role] < need) {  // (a matrix made after alloc_buffers: the encoders', MTP)
       stage_hh_[w.role] = buf(stage_hh_bytes_[w.role] = need);
     }
@@ -571,7 +657,7 @@
     hh = stage_hh_[w.role];
     if (stage_owner_[w.role] != &w || !stage_h8_[w.role]) {
       decode_w8(w, wq, stage_h_[w.role]);
-      h8_weights(w, wq, stage_h_[w.role], hh);
+      h8_weights_sb(w, wq, stage_h_[w.role], hh);
       stage_owner_[w.role] = &w;
       stage_h8_[w.role] = true;
     }
@@ -640,6 +726,8 @@
     // (xw_: wider XMX tiles, the same results, by default in the 140T preset and with h8_auto_ (discrete cards), elsewhere ARC_GEMM_XW=1; zero/xe2/engine_xw.h. On 8-lane GPUs the 140T preset's
     //  chunks (pt) too: gemm_xw8 instead of gemm_x8. A shape it does not take: below)
     if (xw_ && (cl_.sg8 || !pt) && xw_matmul(name, wq, hh, Mp, w.N, w.K, C, ldc, c_off, a, pack)) return;
+    // (H8 SB (per-256 scales) on the wide XMX tile: ARC_H8_SB=1 ARC_GEMM_XW_SB=1, checked at start; the same file)
+    if (xw_sb_ && xw_matmul_sb(name, wq, hh, Mp, w.N, w.K, C, ldc, c_off, a)) return;
     if (pack) throw std::logic_error(std::string("gemm ") + name + ": packed operands for a shape gemm_xw8 did not take");
     const int cg = pt ? 2 : h8_cg_for(w.N);
     cl_kernel k = pt ? gemm_kernel(h8_qtype(), false, 1, 2, 32, p140_g128(h8_qtype())) : gemm_kernel(h8_qtype(), false, -1, cg);
