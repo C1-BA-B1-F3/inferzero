@@ -1,0 +1,5 @@
+# Arc 130T precision experiments
+
+Start from 3f3100a. Target the Qwen4 35B A3B UD-IQ4_XS profile only. Keep the single-pass and H8 profiles and the default engine unchanged. Do not raise the memory budget or re-enable copy-engine prefetch. Check the local 480-position KL ceiling (0.015), L2, worst cosine and token agreement. The short reference is a regression test, not evidence for other languages or long inputs. Strictly arithmetic-preserving variants must also match logits. Separate prompt GPU time from wall time and MTP generation.
+
+First fuse verification across rows at unchanged precision. Compare static role-specific omissions of prompt residuals against the unmodified implementation before considering adaptive selection. Test HC correction on safe packed rows, never force the blocked f32 storage path. Prefer existing launch shapes over new kernels when equivalent; time individual kernels. Reject mismatches, spills that lose time, or gains inside run-to-run variation. Keep speculative numerical variants opt-in. Run the GPU serially, stop on a hang marker or error and isolate temporary environment settings.
