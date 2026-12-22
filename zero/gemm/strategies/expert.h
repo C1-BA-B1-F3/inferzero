@@ -935,7 +935,9 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const bool fold_env = fold_sw >= 0 ? fold_sw == 1 : gemm_defaults().moe_rg_fold;
     const bool q2two = q2_ && q2mm_;
     const bool kq = L.ex_type[i] == GGML_Q4_K || L.ex_type[i] == GGML_Q5_K;
-    const bool fold = q2two && fold_env && !(cl_.sg8 && !xdefs.empty()) && !kq;
+    // Skip only the residual product, not the two-plane layout, mh2_ or SwiGLU.
+    const bool residual = q2two && !q4_single_expert(L.il);
+    const bool fold = residual && fold_env && !(cl_.sg8 && !xdefs.empty()) && !kq;
     const bool fold_mul = fold && i == 1 && !hp.gemma && !hp.inkling;
     const std::string fold_defs =
         fold ? " -DRG_Q2A=" + std::to_string(i == 2 ? q2m_hq_ : q2_aq_) +
@@ -967,7 +969,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     int kv = i == 2 ? F : K;
     // (two-pass mode: the matrix on the values, then on their residual, added; the up projection into mh2_ and
     //  the GELU product after both)
-    const int passes = q2two && !fold ? 2 : 1;
+    const int passes = residual && !fold ? 2 : 1;
     for (int ps = 0; ps < passes; ++ps) {
       cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : (ps ? from(aq_, q2_aq_) : aq_);
       cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : (ps ? from(asc_, q2_sc_) : asc_);
@@ -1159,7 +1161,8 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
       //  on their residual (the quantizer's second rows, q2_aq_), added; the up projection into mh2_ and silu(gate) x up
       //  after both, as moe_rg does)
       if (x.q2gemm && i == 2 && !x.q2dn) throw std::logic_error("moe_gemm: a two-pass model's down projection (moe_rg's)");
-      for (int ps = 0; ps < (x.q2gemm ? 2 : 1); ++ps) {
+      const int passes = x.q2gemm && !q4_single_expert(L.il) ? 2 : 1;
+      for (int ps = 0; ps < passes; ++ps) {
         // (the down's second pass: the residual rows moe_quant wrote at q2m_hq_ / q2m_sc_, and their sums)
         // (ARC_MOE_SEG's second step: a kept chunk's rows, its residual at its set's offsets, moe_b_)
         const size_t aq2 = moe_b_ ? moe_b_->aq2 : q2_aq_, sc2 = moe_b_ ? moe_b_->sc2 : q2_sc_;

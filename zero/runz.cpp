@@ -1251,6 +1251,7 @@ static int run_main(int argc, char** argv) {
             "  --dump-logits F       write the prompt logits and every generation step's (f32) to F, to compare runs bitwise\n"
             "                        (plain decoding writes one row more, its last token's: a drafted run's rows are\n"
             "                        the plain run's first N, so compare those)\n"
+            "                        single-GPU --bench-pp: only the final prompt's last row, outside timing\n"
             "  --ring-snap-test      Gemma 4: a snapshot's ring copy restored after the rings moved on (a 7,600+ token\n"
             "                        prompt), the next tokens' logits against a fresh run, bit for bit\n"
             "  --snap-test           a snapshot (device, then host) restored after other tokens, the next tokens' logits\n"
@@ -2706,6 +2707,13 @@ static int run_main(int argc, char** argv) {
       const std::vector<float>& lg = eng.forward(bt.data(), bench_pp);
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       printf("pp%d run %d: %.1f ms  ->  %.1f tokens/s%s\n", bench_pp, r, ms, bench_pp / ms * 1000.0, note);
+      // The short KL prompt does not exercise the large-chunk MoE route.
+      if (r == runs - 1 && !dump_logits.empty()) {
+        FILE* out = fopen(dump_logits.c_str(), "wb");
+        if (!out) throw std::runtime_error("cannot open --dump-logits output");
+        const size_t written = fwrite(lg.data(), sizeof(float), lg.size(), out);
+        if (fclose(out) || written != lg.size()) throw std::runtime_error("cannot write --dump-logits output");
+      }
       if (!toks.empty()) tok = (int)logit_scan::first_max(lg.data(), lg.size());
       // (ARC_LAUNCH_STATS: the planned products' activation bytes of the prompt, a pass of bench_pp rows; the last run's)
       if (zrt::launch_stats && r == runs - 1)

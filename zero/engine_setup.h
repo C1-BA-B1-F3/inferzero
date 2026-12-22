@@ -672,6 +672,11 @@
     if (zrt::kit) kit_meta_[k] = {which, defs, name};  // (runz --kernel-kit: its other forms built from these)
     return kcache_[key] = k;
   }
+  // Arc 130T: the 103 tile with float scale products is faster at TM16 only.
+  bool q4_fsc103() const {
+    static const bool enabled = getenv("ARC_Q4_FSC103") && atoi(getenv("ARC_Q4_FSC103")) == 1;
+    return enabled && hp.qwen4 && q2mm_ && !xmx_ && !h8_;
+  }
   // (experiments: ARC_GEMM_DEFS adds build options, ARC_GEMM_TM sets the tokens per sub-group)
   static const std::string& gemm_extra() {
     // (inside a lambda: MSVC 19.51 leaves a static std::string empty when it is copy-initialized from a ?: whose
@@ -743,6 +748,7 @@
     return kernel("gemm", grf + more + "-DQTYPE=" + std::to_string(qtype) + (act32 ? " -DACT32" : "") +
                               (tmv != 16 ? " -DTM=" + std::to_string(tmv) : std::string()) +
                               (tp8 ? " -DTP=8" : "") +
+                              (qtype == 103 && act32 && tmv == 16 && xmx <= 0 && q4_fsc103() ? " -DFSC103" : "") +
                               (tp_keep ? " -DW8M_TP_KEEP" : "") + xe2_cg_defs(cg) + gemm_extra() +
                               ((xmx < 0 ? xmx_ : xmx != 0) ? xmx_defs() + xe2_x2d() + xe2_wpf() : std::string()),
                   "gemm");
@@ -1330,4 +1336,3 @@
     if (!bad.empty()) zlog::eprintf("inferzero: %s results differ from DP4a (%s ): %s (please report)\n", mode ? "H8 XMX" : "XMX", bad.c_str(), mode ? "H8 off" : "DP4a");
     return bad.empty();
   }
-

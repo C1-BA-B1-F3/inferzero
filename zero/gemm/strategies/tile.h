@@ -35,6 +35,7 @@ void plan_tile(const GpuWeight& w, int Mp, int acc, bool act32, gemm::TileParams
   //  such tiles; else tile_tm)
   const int tm_a32 = act32 && gd.tile_tm_act32 > 0 && Mp % gd.tile_tm_act32 == 0 ? gd.tile_tm_act32 : gd.tile_tm;
   t.tm = pt ? 32 : p140_ ? 16 : tm_set ? gemm_tm() : tm_a32;
+  if (!tm_set && t.form == -1 && act32 && w.gemm_qtype == 103 && q4_fsc103()) t.tm = 16;
   static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 0;
   static const bool wgy_set = getenv("ARC_GEMM_WGY") != nullptr;
   static const int wgy_env = wgy_set ? atoi(getenv("ARC_GEMM_WGY")) : 0;

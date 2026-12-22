@@ -823,7 +823,9 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #endif
 #elif defined(H8)
         const int plo = acc0, phi = acc1;
-#elif defined(TILE_FSC)
+#elif defined(TILE_FSC) || (defined(FSC103) && QTYPE == 103 && defined(ACT32))
+        // Q4_K/Q5_K: |dot * scale| <= 32 * 128 * 31 * 63 < 2^24.
+        // The float products are exact, preserving the order of the FMAs below.
         const float plo = (float)acc0 * (float)sc0, phi = (float)acc1 * (float)sc2;
 #else
         const int plo = MULS(acc0, sc0), phi = MULS(acc1, sc2);
@@ -850,8 +852,13 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #if HAS_MIN
 #if SC32
         // (103: mn0 == mn1 and mn2 == mn3, the 32-block's min in both halves: one product a half, two shuffles less)
+#if defined(FSC103) && QTYPE == 103
+        const float mlo = (float)BCAST(b01[m / 16], m % 16) * (float)mn0;
+        const float mhi = (float)BCAST(b23[m / 16], m % 16) * (float)mn2;
+#else
         const int mlo = MULMIN(BCAST(b01[m / 16], m % 16), mn0);
         const int mhi = MULMIN(BCAST(b23[m / 16], m % 16), mn2);
+#endif
 #else
         const int mlo = MULMIN(BCAST(b0[m / 16], m % 16), mn0) + MULMIN(BCAST(b1[m / 16], m % 16), mn1);
         const int mhi = MULMIN(BCAST(b2[m / 16], m % 16), mn2) + MULMIN(BCAST(b3[m / 16], m % 16), mn3);

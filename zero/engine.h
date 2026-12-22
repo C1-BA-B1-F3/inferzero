@@ -914,6 +914,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     h8_dp4a_ = !p140_ && !h8_auto_ && h8_dp4a_wanted();  // (every prompt chunk on iGPUs without XMX: engine_xe2.h)
     h8p_ = !p140_ && !h8_auto_ && h8p_wanted();  // (ARC_H8_DENSE, some products of a MoE model: engine_xe2.h)
     h8_init();  // (H8 prompt GEMMs, ARC_H8=1: zero/engine_h8.h; after q2_init, before alloc_buffers)
+    // Opt-in for the measured single-device Qwen4 35B profile. Keep the same
+    // two-plane buffers: small chunks, MTP and every dense matmul still need them.
+    q4_strict_ = getenv("ARC_Q4_STRICT") && atoi(getenv("ARC_Q4_STRICT")) == 1;
+    if (q4_strict_) {
+      if (!hp.qwen4 || hp.n_layer != 40 || hp.n_embd != 2048 || !q2_ || !q2mm_ || opt.attn_int8 ||
+          h8_ || tp_on() || opt.pp_size > 1 || npu_wanted())
+        throw std::runtime_error("ARC_Q4_STRICT needs single-GPU Qwen4 35B precise, float attention, no H8 or NPU");
+      LOG_INF("inferzero: ARC_Q4_STRICT: float HC inputs at layer 0, one-pass prompt experts from layer 16\n");
+    }
     p140_ = p140_ && h8_;
     h8p_ = h8p_ && h8_;
     if (!opt.dry) build_kernels();
@@ -2196,6 +2205,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // (two-pass matmul inputs: Gemma 4's mode, and Flash Next's dense matmuls with ARC_FN_Q2=1, an F21.13 experiment:
   //  363-token KL against f32 0.0483 -> 0.0384, 4K prompt 191 -> 160 tok/s; its experts stay one pass)
   bool q2mm_ = false;
+  bool q4_strict_ = false;
+  bool q4_single_expert(int layer) const {
+    return q4_strict_ && layer >= 16 && layer < hp.n_layer && cur_T_ > 8 && !spec_ && !q2_off_;
+  }
   // (Gemma 4 E2B / E4B prompts: the global layers' attention on the int8 K / V copy, attn_ps, instead of the float
   //  attention; f32 reference simulation, 480 tokens: KL 0.00081 -> 0.00145 with q / K / V / P rounded as attn_ps
   //  does; 13,921-token prompt: attn_global 11.8 s of 29.7 s GPU. Generation stays float. ARC_G4_ATT8=0: off)
@@ -2528,7 +2541,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         const int cmb0 = hc_pend_ld_ >= 0 && hc_pend_il_ + 1 == L.il ? hc_pend_ld_ : -1;
         hc_pend_ld_ = -1;
         hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
-               L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
+               L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0, L.il == 0);
         if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc, aq_ unchanged: dfl_capture)
         if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
         else layer_attn(L, T, Mp);
@@ -2537,7 +2550,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         const bool cfuse = hc_ctake_ok(T) && !dbg_rows;
         if (!cfuse) hc_combine(L.hc_down[0].N, T, 2 * L.il);
         if (dbg_rows) dbg_row(T - 1);
-        hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], T, Mp, 1, 0, 2 * L.il, cfuse ? L.hc_down[0].N : -1);
+        hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], T, Mp, 1, 0, 2 * L.il, cfuse ? L.hc_down[0].N : -1, L.il == 0);
         static const int dbg_mix = getenv("ARC_DBG_MOE") ? atoi(getenv("ARC_DBG_MOE")) : -1;
         if (L.il == dbg_mix && T > 1) {  // (debug: the FFN mixer's output and inject logits of the last row)
           const int E = hp.n_embd, LD = L.hc_down[1].N;

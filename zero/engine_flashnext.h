@@ -134,10 +134,13 @@
     return e >= 0 ? e != 0 : gemm_defaults().hc_up1_quant;
   }
   void hc_mix(cl_mem normw, const GpuWeight& down, const GpuWeight& up, int T, int Mp, int act32, int r0, int want = -1,
-              int cmb_ld = -1) {
+              int cmb_ld = -1, bool first_layer = false) {
     const int E = hp.n_embd, HC = hp.hc_n, W = hp.hce(), LD = down.N, LR = hp.hc_lr, KP = hc_lr_pad();
     float eps = hp.eps;
-    const bool w8 = hc_w8_ok(down, up);
+    // Correct the first pair of mixers before planning the fused norm (the
+    // float projections need xn stored). Keep the GPU-safe Q8_0/Q8S weights.
+    const bool correct = q4_strict_ && first_layer && T > 8 && !spec_;
+    const bool w8 = !correct && hc_w8_ok(down, up);
     // (the up projection and the mean in one launch, ARC_HC_UPMIX: zero/gemm/strategies/mixer.h. res: from the streams,
     //  ARC_HC_CNORM, until that form's first-use check says no)
     HcUpmixPlan ux;
