@@ -240,7 +240,7 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
 #pragma unroll
       for (int i = 0; i < PREP_VPL; ++i) { vstore_half(v[i], i, kd); vstore_half(vs[i], i, vd); }
     }
-    return;
+    if (f32_attn == 1) return;  // 2: a long prompt also writes the int8 cache below
   }
   // int8 copy of the row (absmax scale per 64-dim block = 4 lanes)
   float amax = 0.0f;
@@ -2050,4 +2050,3 @@ __kernel void mtp_concat_hc(__global const float* e, __global const float* h, __
     o[E + i] = hr[i] * rh * ws[i];
   }
 }
-

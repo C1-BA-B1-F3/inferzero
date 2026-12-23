@@ -116,6 +116,9 @@
       for (const Layer& L : layers_)
         if (!hp.recurrent(L.il) && !tp_att_idle_) ++nl, rows += (size_t)att_cap(L.att, c);
       n += rows * hp.n_head_kv * kv_pos_bytes() + nl * v4w_bytes();  // (+ ARC_KV_V4R_WIN's window)
+      for (const Layer& L : layers_)
+        if (q4_attn8(L.il)) n += (size_t)att_cap(L.att, c) * hp.n_head_kv *
+                                  (2 * (size_t)hp.head_dim + 2 * (size_t)kv8_sb(hp.head_dim) * 4);
       n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
     }
     return n;
@@ -973,4 +976,3 @@
     if (dfl_) n += (size_t)batch_rows_ * hp.n_embd * 4;
     return n + snapshot_bytes();
   }
-

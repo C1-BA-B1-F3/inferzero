@@ -885,7 +885,10 @@
       o_ = o0;
     } else {
       float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
-      int p0 = pos, nr = lrot, cx = lcap, f32a = opt.attn_int8 ? 0 : 1, rs = rope_shift, ur = use_rpos_;
+      // 2: masked layers keep both caches in every pass (prompt, decode, MTP
+      // verification), so a later long chunk's int8 rows are never stale.
+      int p0 = pos, nr = lrot, cx = lcap,
+          f32a = q4_attn8(L.il) ? 2 : opt.attn_int8 ? 0 : 1, rs = rope_shift, ur = use_rpos_;
       struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
       const bool tab = k_attn_prep_t_ && !ur;  // (ARC_ROPE_TAB: the angles' table in rpos's place)
       cl_kernel kp = tab ? k_attn_prep_t_ : k_attn_prep_;
@@ -901,6 +904,10 @@
     // (the route and its values: the attention plan, zero/gemm/strategies/attn.h; the same order as before: the float
     //  attention, the sparse masks, up to 8 rows, attn_ps past its start, attn_fx where built, attn_q8)
     gemm::AttnRoute ar = batch_.empty() ? attn_route(qsa, T, pos) : gemm::AttnRoute::Dec;
+    if (batch_.empty() && q4_attn8(L.il) && T > 8) {
+      if (qsa) ar = gemm::AttnRoute::Q8;
+      else ar = gemm::attn_prompt_route(attn_plan(), T, pos, k_attn_fx_ != nullptr, attn_q8x_on_);
+    }
     const gemm::AttnPlan& ap = attn_plan();
     // (attn_fx / attn_fxq read one scale a row: Qwen4 KV8's four scale blocks keep to attn_q8 / attn_ps / attn_decode)
     if (kv8_sb(hd) > 1 && ar == gemm::AttnRoute::Fx) ar = gemm::AttnRoute::Q8;

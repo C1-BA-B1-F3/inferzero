@@ -62,6 +62,7 @@ struct GpuWeight {
   cl_mem wq = nullptr, wh = nullptr;  // resident GEMM form (W8, or repacked Q8_0); null = decode just in time
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
+  bool personal_h8 = false;          // immutable per-weight decision: resident rotations are in place
   // (matmul1's one-token GEMV, chosen at its first launch and kept: a launch builds no kernel key, ~6 strings, and
   //  looks nothing up, ~330 times a token; a split model's shard threads shared the heap's lock for them on Windows,
   //  issue #4, 2026-11-21. g1k[q2_fuse_]; guk: gemv_gu's gate + up kernel, on the gate's weight. The same kernels)
@@ -917,11 +918,42 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // Opt-in for the measured single-device Qwen4 35B profile. Keep the same
     // two-plane buffers: small chunks, MTP and every dense matmul still need them.
     q4_strict_ = getenv("ARC_Q4_STRICT") && atoi(getenv("ARC_Q4_STRICT")) == 1;
+    personal_ = getenv("ARC_Q4_PERSONAL") && atoi(getenv("ARC_Q4_PERSONAL")) == 1;
+    if (personal_) {
+      if (!hp.qwen4 || hp.n_layer != 40 || hp.n_embd != 2048 || !q2_ || !q2mm_ || q4_strict_ ||
+          !h8_ || !h8_row() || h8_q2() || !h8_env() || tp_on() || opt.pp_size > 1 || npu_wanted() ||
+          opt.slots > 1 || !opt.dflash.empty() || !opt.dspark.empty())
+        throw std::runtime_error("ARC_Q4_PERSONAL requires single-GPU Qwen4 35B precise + H8R");
+      auto param = [](const char* key, int def, int hi) {
+        const char* v = getenv(key);
+        if (!v) return def;
+        char* end = nullptr;
+        const long n = strtol(v, &end, 0);
+        if (end == v || *end || n < 0 || n > hi) throw std::runtime_error(std::string("bad ") + key);
+        return (int)n;
+      };
+      personal_h8_from_ = param("ARC_PERSONAL_H8_FROM", 12, 40);
+      personal_ex_from_ = param("ARC_PERSONAL_EX_FROM", 12, 40);
+      personal_mask_ = param("ARC_PERSONAL_MASK", 7, 127);
+      if (!opt.dry) LOG_INF("inferzero: Q4 personal: H8 from %d roles %d, single prompt experts from %d\n",
+                            personal_h8_from_, personal_mask_, personal_ex_from_);
+    }
     if (q4_strict_) {
       if (!hp.qwen4 || hp.n_layer != 40 || hp.n_embd != 2048 || !q2_ || !q2mm_ || opt.attn_int8 ||
           h8_ || tp_on() || opt.pp_size > 1 || npu_wanted())
         throw std::runtime_error("ARC_Q4_STRICT needs single-GPU Qwen4 35B precise, float attention, no H8 or NPU");
       LOG_INF("inferzero: ARC_Q4_STRICT: float HC inputs at layer 0, one-pass prompt experts from layer 16\n");
+    }
+    // P4: selected attention layers use int8 only for long prompts. Both cache
+    // forms are written there, so single-token and MTP verification stay float.
+    q4_attn_mask_ = getenv("ARC_Q4_ATT8_MASK") ? strtoull(getenv("ARC_Q4_ATT8_MASK"), nullptr, 0) : 0;
+    // Saved states are disabled whenever the mixed-attention mask is active.
+    if (q4_attn_mask_) {
+      if (!hp.qwen4 || hp.n_layer != 40 || opt.attn_int8 || kv8_precise_on() || tp_on() || opt.pp_size > 1 ||
+          npu_wanted() || opt.slots > 1 || !opt.dflash.empty() || !opt.dspark.empty())
+        throw std::runtime_error("ARC_Q4_ATT8_MASK needs single-GPU Qwen4, float attention, one slot and no other drafter");
+      LOG_INF("inferzero: Q4 prompt attention: int8 layer mask 0x%llx; decode remains float\n",
+              (unsigned long long)q4_attn_mask_);
     }
     p140_ = p140_ && h8_;
     h8p_ = h8p_ && h8_;
@@ -2206,8 +2238,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   //  363-token KL against f32 0.0483 -> 0.0384, 4K prompt 191 -> 160 tok/s; its experts stay one pass)
   bool q2mm_ = false;
   bool q4_strict_ = false;
+  uint64_t q4_attn_mask_ = 0;
+  bool personal_ = false;
+  int personal_h8_from_ = 0, personal_ex_from_ = 0, personal_mask_ = 0;
+  bool q4_attn8(int layer) const {
+    return layer >= 0 && layer < 64 && ((q4_attn_mask_ >> layer) & 1);
+  }
   bool q4_single_expert(int layer) const {
-    return q4_strict_ && layer >= 16 && layer < hp.n_layer && cur_T_ > 8 && !spec_ && !q2_off_;
+    return ((q4_strict_ && layer >= 16) || (personal_ && layer >= personal_ex_from_)) &&
+           layer < hp.n_layer && cur_T_ > 8 && !spec_ && !q2_off_ && batch_.empty();
   }
   // (Gemma 4 E2B / E4B prompts: the global layers' attention on the int8 K / V copy, attn_ps, instead of the float
   //  attention; f32 reference simulation, 480 tokens: KL 0.00081 -> 0.00145 with q / K / V / P rounded as attn_ps
@@ -2339,6 +2378,13 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                std::to_string(c_off) + " not a multiple of 4 floats (16-byte block writes)");
     if (p.route == gemm::Route::H8) {  // (ARC_H8=1, zero/engine_h8.h; h8_takes, the same test as layer_ffn's)
       const GemmRouteScope rs(*this, gemm::Route::H8);
+      if (personal_) {
+        q2_fused_ = true;  // this product uses only its main plane
+        if (w.K == hp.n_embd && (w.role == 0 || w.role == 1 || (w.role >= 3 && w.role <= 5))) {
+          H8Src src(this, hco_);
+          return h8_matmul(name, w, Mp, C, ldc, c_off, acc, act32);
+        }
+      }
       return h8_matmul(name, w, Mp, C, ldc, c_off, acc, act32);
     }
     mm_tile(name, w, p.tile, Mp, C, ldc, c_off, acc, act32);

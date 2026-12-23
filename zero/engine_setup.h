@@ -675,7 +675,7 @@
   // Arc 130T: the 103 tile with float scale products is faster at TM16 only.
   bool q4_fsc103() const {
     static const bool enabled = getenv("ARC_Q4_FSC103") && atoi(getenv("ARC_Q4_FSC103")) == 1;
-    return enabled && hp.qwen4 && q2mm_ && !xmx_ && !h8_;
+    return enabled && hp.qwen4 && q2mm_ && !xmx_ && (!h8_ || personal_);
   }
   // (experiments: ARC_GEMM_DEFS adds build options, ARC_GEMM_TM sets the tokens per sub-group)
   static const std::string& gemm_extra() {

@@ -1203,6 +1203,16 @@
       return;
     }
     for (int id : ranked) take(id);
+    // The package list is mostly code/English. Optionally fill the remaining
+    // rows with Han characters/words before the BPE fallback. Draft head only.
+    if (const char* extra = getenv("ARC_MTP_SUPPLEMENT"); extra && *extra && hp.qwen4 && V == 248320) {
+      std::ifstream in_ids{std::filesystem::path(extra)};
+      if (!in_ids) throw std::runtime_error("cannot open ARC_MTP_SUPPLEMENT");
+      const size_t before = ids.size();
+      int id;
+      while ((int)ids.size() < N && in_ids >> id) take(id);
+      if (!opt.dry) LOG_INF("inferzero: MTP draft supplement: %zu extra rows\n", ids.size() - before);
+    }
     for (int id = 0; id < V && (int)ids.size() < N; ++id) take(id);  // (past the list: the lowest ids, BPE's first merges)
     std::sort(ids.begin(), ids.end());  // (so the first of equal logits is the lowest id, as in the full head)
     const size_t rb = nbytes / (size_t)V;

@@ -698,6 +698,7 @@ inline void flush(Dev& d) {
   for (int i = 0; e == (ze_result_t)0x70000003 && i < 8 && &d == &D() && oom_hook && oom_hook(); ++i)
     e = submit();
   ZE_CHECK(e);
+  idle_to_work();  // recorded lists: count the idle before this real submit too
   r.used = true;
 }
 // ARC_LAUNCH_STATS=1: the host's waits and the immediate list's cuts, by cause (docs/design-step-waits.md, step 0).

@@ -1665,8 +1665,10 @@
         const size_t cap = (size_t)att_cap(L.att, ctx), kvb = (size_t)hp.n_head_kv * cap * hp.head_dim * 2;
         // int8 attention: K/V int8 in 16-key blocks + scales (Qwen: SB = 1, Qwen4 KV8: 4; sb_opt);
         // f32 attention: f16 K/V rows
-        const size_t kvi = opt.attn_int8 ? kvb : 64;
-        const size_t scb = opt.attn_int8 ? (size_t)hp.n_head_kv * cap * kv8_sb(hp.head_dim) * 4 : 64;
+        const bool i8 = opt.attn_int8 || q4_attn8(L.il);
+        L.i8 = i8;
+        const size_t kvi = i8 ? kvb : 64;
+        const size_t scb = i8 ? (size_t)hp.n_head_kv * cap * kv8_sb(hp.head_dim) * 4 : 64;
         const size_t ringb = (size_t)hp.n_head_kv * (size_t)kv8_ring() * hp.head_dim * 2;
         const size_t kcb = opt.attn_int8 ? (ringb ? ringb : 64) : kvb;
         L.kc = buf(kcb);
@@ -1731,4 +1733,3 @@
     for (auto& L : layers_) bind_one(L);
     if (mtp_block_) bind_one(mtp_);
   }
-

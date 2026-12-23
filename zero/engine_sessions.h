@@ -21,7 +21,7 @@
   size_t saved_size(int keep_from) {
     if (hp.inkling) return 0;  // (Inkling 2: its 48 cache slots and conv states are not saved yet, zero/engine_inkling.h)
     if (hp.ds41) return ds_saved_size();  // (DeepSeek-V4.1: a layout of its own, zero/engine_ds41.h)
-    if (!opt.attn_int8) return 0;
+    if (!opt.attn_int8 || q4_attn_mask_) return 0;
     std::vector<int32_t> hdr;
     std::vector<Seg> segs;
     save_layout(keep_from, hdr, segs);
@@ -42,7 +42,7 @@
   bool save_state(const Sink& out, int keep_from, bool host_snapshot = true) {
     if (hp.inkling) return false;  // (as saved_size)
     if (hp.ds41) return ds_save_state(out, host_snapshot);
-    if (!opt.attn_int8) return false;
+    if (!opt.attn_int8 || q4_attn_mask_) return false;
     flush_mtp_pending();
     std::vector<int32_t> hdr;
     std::vector<Seg> segs;
@@ -62,7 +62,7 @@
     for (int i = 0; i < (int)snaps_.size(); ++i) drop_snapshot(i);
     drop_host_snapshot();
     if (hp.ds41) return ds_load_state(f);
-    if (!opt.attn_int8) return false;
+    if (!opt.attn_int8 || q4_attn_mask_) return false;
     const auto kl = kv_layers();
     std::vector<int32_t> hdr(11);
     if (!get(f, hdr.data(), hdr.size() * 4)) return false;
@@ -449,7 +449,13 @@
   }
   // (a saved state loads only into the same layout: ring caches (swa_rings), the 4-bit V copy, the two-pass mode's float K / V rows)
   // Strict prefill changes cached states even though their physical layout is unchanged.
-  int state_flags() const { return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) | (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0) | (q4_strict_ ? 256 : 0); }  // (2: the removed
+  int state_flags() const {
+    const uint64_t m = q4_attn_mask_;
+    const int mixed = m ? (int)(((m ^ (m >> 20) ^ (m >> 40)) & 0x3fffff) << 9) : 0;
+    const int profile = personal_ ? 512 | (personal_h8_from_ << 10) | (personal_ex_from_ << 16) | (personal_mask_ << 22) : 0;
+    return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) |
+           (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0) | (q4_strict_ ? 256 : 0) | mixed | profile;
+  }  // (2: the removed
   //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B; 128: ARC_KV_V4R's
   //  rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with)
   // header and device ranges of save_state()
@@ -742,6 +748,7 @@
           const double rows = std::ceil(c / 16) * 16;
           n += (al.ring ? std::min(rows, (double)((al.window + ch_est + 15) / 16 * 16)) : rows) * nkv *
                (double)kv_pos_bytes();
+          if (q4_attn8(il)) n += rows * nkv * (2.0 * hd + 2.0 * (hd / 64) * 4.0);
           continue;
         }
         const bool i8 = !q2_est || (opt.mtp && (il == g4_kv_layer(hp.n_layer - 2) || il == g4_kv_layer(hp.n_layer - 1))) ||
