@@ -1,307 +1,137 @@
-# inferzero
+# inferzero — Intel Arc 130T original-precision fork
 
-**Fast local LLMs on an Intel laptop iGPU.** A from-scratch inference engine for **Intel integrated GPUs
-(Xe-LPG / Meteor Lake "Arc Graphics"; Xe2 / Xe3 such as Lunar Lake and Panther Lake's Arc B390 too)**, written in
-C++ on **Level Zero**. It loads GGUF files directly, serves an **OpenAI-, Anthropic- and Ollama-compatible API with
-a web UI** (web search and voice conversation included), and plugs into the [Pi](https://pi.dev) coding agent with
-one command. Built and tuned on a Core Ultra 5 125H with 32 GB of RAM: no discrete GPU, no XMX matrix engines.
+> **Unofficial fork optimized and measured for the Intel Arc 130T integrated GPU.**
+> This branch is **not** upstream inferzero and is not endorsed by its maintainers. The upstream README is preserved at [README.upstream.md](README.upstream.md).
+>
+> **Scope of this branch: the original-precision `exact` profile only.** Relaxed-precision profiles are intentionally not included in this branch's published results.
 
-**[Download](https://github.com/rizagp/inferzero/releases/latest)** · [Features](docs/features.md) · [Usage guide](USAGE.md) · [Install and build](docs/install.md) · [Measured results](docs/before-after.md) · [Changelog](CHANGELOG.md) · **[Contribute](CONTRIBUTING.md)** · **[Support this project](#support-the-project)**
+**中文说明：** [README.zh-CN.md](README.zh-CN.md)
 
-> **🎯 Sponsor goal: a discrete Arc test bench (Arc Pro B60), so every change for Arc cards is measured on real hardware
-> before it reaches you.** [❤ Sponsor on GitHub](https://github.com/sponsors/rizagp) · [the goals](#support-the-project)
+## Target hardware: Intel Arc 130T
 
-## Why it is worth a look
+This fork targets the **Intel Arc 130T iGPU** (7 Xe cores, up to 2.2 GHz, 63 INT8 TOPS, 16 GB shared memory on the tested system). The tested machine is:
 
-- **Prompts 2.7-7.4x faster than llama.cpp** (Vulkan / SYCL) on the same GGUF files and laptop, by building every
-  matrix product on the iGPU's int8 DP4a units: a 34K-token code prompt on Qwen3.8 27B takes 5.5 minutes instead
-  of 40 (Vulkan).
-- **Mixture-of-experts models larger than the GPU memory**, experts streamed from the SSD into a GPU cache while
-  the GPU computes: Qwen3.6 35B-A3B with a 131K-262K context, Qwen3.8 Flash Next (52 GB of experts) on a 32 GB laptop.
-- **Speculative decoding that never changes the answer**: the model's MTP block and a DFlash2 block drafter guess
-  up to 7 tokens per step; Python code on the 35B runs at ~50 tok/s, the text identical to plain decoding.
-- **Accuracy measured, not assumed**: every model is checked against an independent f32 CPU implementation, and
-  perplexity is at or below llama.cpp's on the same files.
-- **Deterministic**: the same prompt gives the same logits bit for bit, run after run, whatever the expert cache
-  size or engine, and the drafters give exactly the text of plain decoding. Every speed change is held to that.
-- **Built for agents and long documents**: prompt and session caches (a new message only processes itself), system
-  prompts kept on disk per project, images and audio input, schema-constrained tool calls, model switching from
-  inside Pi, two Pi sessions at once on one model (`--slots 2`): when both are writing, their next tokens run in
-  one engine pass (27B prose 7.3 -> 10.5 tok/s together, 35B 20.2 -> 24.7, Gemma 4 26B 19.8 -> 26.2).
-- **A web UI that searches and talks**: the model can search the web and read pages (the server fetches them,
-  public addresses only), and you can talk to it: the microphone stays open (Gemma 4 E4B / 12B hear the audio
-  themselves; with `--whisper auto` Qwen3-ASR writes it down for any model), it answers aloud sentence by sentence,
-  can be interrupted, and looks things up while it talks. Speech to text also fills the **Transcripts** menu:
-  audio and video files, recordings, and meetings (your microphone and the meeting's sound, written as Me / Others),
-  each with a summary. From a phone or anywhere it works through a Cloudflare Tunnel with a password, installable as
-  an app ([docs/remote-access.md](docs/remote-access.md)).
-- **Long documents read properly**: a document the context takes comes whole; a longer one by its outline, page
-  ranges or a search; and for all of it, `digest_file` has the model read it part by part (sections and functions
-  kept whole) into notes saved with the chat. Answers say which page they come from.
-- **OCR of PDFs and images** with Xiaomi-OCR-0: a PDF read page by page to its last page, saved to a Markdown
-  file, tables as tables; a chat model reads that file afterwards.
-- **Conversations that keep their cache**, Gemma 4 too: after a 20K-token tool result a one-line follow-up takes
-  0.8 s on Gemma 4 E4B, not 38 s.
-
-The whole tour, with how to use each feature: **[docs/features.md](docs/features.md)**.
-
-## Try it
-
-You need:
-- Windows 11 (64-bit) and Intel's graphics driver;
-- an Intel Core Ultra with Arc integrated graphics;
-- 16 GB of RAM for the 4B / E4B models, 32 GB for the 12B-35B ones and Inkling 2 Mini.
-
-Discrete Arc cards work too, experimentally: the B-series (Xe2: B580, B570, Pro B50 / B60 / B65 / B70), the
-A-series (Alchemist: A770, A750, A580, A380) and the Data Center GPU Max. A user runs 1-4 Arc Pro B60s, another two A770s, and one model can be split over
-several cards (`--gpus N`). See [Discrete GPUs](#discrete-arc-gpus-experimental).
-
-**Linux** (Ubuntu 24.04 or newer): download `inferzero-<version>-linux-x64.tar.gz` from the same release, unpack it, and
-run `./zero-launcher.sh` (a terminal menu that downloads a model and starts the headless server). It needs Intel's GPU
-runtime and nothing else (bash, curl): [docs/install.md](docs/install.md#linux). A `Dockerfile`, a `compose.yaml` (run
-on Unraid with an Arc B580 and with Arc Pro B50s) and a Kubernetes file (not tested yet) are in [docker/](docker).
-
-On Windows:
-
-1. Download `inferzero-<version>-win64.zip` (9 MB) from the
-   **[latest release](https://github.com/rizagp/inferzero/releases/latest)** and unpack it anywhere.
-2. Double-click `zero-launcher.cmd` (Windows may ask once: "More info", "Run anyway").
-   Packages released before the rename (up to 2026.11.10.3) are named `arcinferzero-<version>-win64.zip` and start
-   with `arc-launcher.cmd`.
-3. Pick a model (the one that suits the laptop's RAM is ticked) and "Download and start": the web UI opens at
-   `http://127.0.0.1:8090/`.
-
-No compiler and no Python needed. The testers' tools, `bench/`, `tests/` and the sources come in a second download
-of the same release, the kit (`inferzero-<version>-kit-win64.zip`, `-kit-linux-x64.tar.gz`), unpacked over the
-package's folder: only needed to measure a card for us or to build. From the sources: install Visual Studio Build
-Tools (C++), then `.\setup.cmd`
-builds everything, downloads the models you pick and connects the [Pi](https://pi.dev) coding agent
-([docs/install.md](docs/install.md)). Day-to-day use, the web UI, Pi and the server's options:
-**[USAGE.md](USAGE.md)**.
-
-## Results at a glance
-
-One setup per block: open the one you want. Speeds are in tokens a second. Every setup and the older runs:
-**[the results page](https://rizagp.github.io/inferzero/results.html)**.
-
-<details open>
-<summary><b>Core Ultra 5 125H laptop</b>: every model (2026-12-13, release 2026.12.13.02)</summary>
-
-32 GB LPDDR5x-6400 shared by the CPU and the iGPU, Windows 11. Not timed again on the releases since. Prompt (pp) with
-the wait for the first token in brackets; generation (tg) over 256 tokens, plain and with the model's drafters; KL
-against an f32 reference on 480 tokens (0 = identical; every model is held under 0.015). Every number marked * is from
-2026-11-09, not measured again. The others are the lowest and highest of 2 or more runs on 2026-12-13, with
-2026.12.13.01 or .02; the precise Qwen4 prompts are from .02's code. This laptop has a fast and a slow state 10-20 %
-apart with the same program; the cause is not known.
-
-| Model | pp 8K (wait) | pp 32K (wait) | pp 131K (wait)* | tg | tg with drafting | KL vs f32* |
-|---|---|---|---|---|---|---|
-| Qwen4 35B-A3B UD-IQ4_XS, `--fast` (MoE, experimental) | 426-510 (16-19 s) | 353-452 (72-93 s) | – | 16.9-19.4 | 30.0-30.3 (MTP) | – |
-| Qwen4 35B-A3B UD-IQ4_XS, precise (the default) | 251-252 (33 s) | 172-197 (2.8-3.2 min) | – | 16.8-17.7 | 22.8-23.4 (MTP) | – |
-| Qwen3.6 35B-A3B (MoE, experts on the SSD) | 737-875 (9.4-11 s) | 590-679 (48-56 s) | 324 (6.7 min) | 21.2-22.0 | 36.0-39.7 (DFlash2) | 0.0040 |
-| Qwen3.8 Flash Next (MoE, 52 GB of experts on the SSD) | 205 (40 s)* | 174 (3.1 min)* | 146 (15 min) | 6.3* | 7.6 (DFlash2)* | 0.0117 |
-| Qwen3.8 27B (dense) | 134-137 (60-61 s) | 117-123 (4.4-4.7 min) | 81 (27 min) | 4.9-5.3 | 14.0-14.2 (DFlash2) | 0.0005 |
-| Gemma 4 26B-A4B (MoE) | 232 (35 s)* | 124 (4.4 min)* | 44 (50 min) | 19.8* | – | 0.0048 |
-| Qwen3.5 9B | 428-473 (17-19 s) | 367-396 (83-89 s) | 278 (7.8 min) | 10.3-10.7 | 19.8-20.3 (MTP) | 0.0014 |
-| Gemma 4 E4B | 707 (12 s)* | 494 (66 s)* | 222 (9.8 min) | 19.1* | 41.8 (drafter)* | 0.0027 |
-| Qwen3.5 4B | 772-883 (9.3-11 s) | 619-734 (45-53 s) | 366 (6.0 min) | 18.8-21.0 | 33.2-34.5 (MTP) | 0.0010 |
-
-Flash Next's row is its fast mode. Its default since 2026-11-22 is the precise mode (KL 0.0033), whose prompts ran at
-about 60 % of that speed then (74.8 tok/s at 3.5K); later speedups of that mode are not measured on this laptop.
-
-</details>
-
-<details>
-<summary><b>Against llama.cpp</b>: the same files on the same laptop (2026-10-25)</summary>
-
-| | inferzero | llama.cpp Vulkan | llama.cpp SYCL |
-|---|---|---|---|
-| Qwen3.5 4B, 2K prompt | **911 tok/s** | 242 | 337 |
-| Qwen3.8 27B, 2K prompt | **113 tok/s** | 23 | 25 |
-| Qwen3.8 27B, 34K code prompt to first token | **327 s** | 2,418 s | 1,624 s |
-| Qwen3.8 27B, generation after that prompt | **3.7 tok/s** | 2.1 | 1.1 |
-| Perplexity, Qwen3.5 4B / 9B / 27B (lower is better) | **6.056 / 5.417 / 4.274** | 6.141 / 5.499 / 4.311 | 6.138 / 5.497 / 4.310 |
-
-On the Arc Pro B70 (December), inferzero is ahead on the 27B and behind on Qwen4 35B-A3B: see the results page.
-
-</details>
-
-<details>
-<summary><b>Qwen3.8 27B on Arc cards</b> (December 2026)</summary>
-
-A 4,096-token prompt and generation, default settings, measured by each card's owner.
-
-| Card | Prompt 4K | Generation | Release |
-|---|---|---|---|
-| Arc Pro B70, Windows (Q5_K_P file, chipset x4 slot) | 2,940 | 23.2-23.5 | 2026.12.11.01 |
-| Arc Pro B60, Linux | 2,011-2,015 | 24.5 | 2026.12.09.07 |
-| Arc B580 12 GB, Linux (part of the model in RAM) | 1,984-1,990 | 11.6 | 2026.12.09.07 |
-| Arc A770 16 GB, Windows | 1,936-1,965 | 22.8 | 2026.12.11.02 |
-| Arc A770 16 GB, Linux (PCIe 3.0) | 1,857-1,883 | 22.5 | 2026.12.11.02 |
-| Arc Pro B50 16 GB, Linux | 1,089-1,093 | 13.7 | main, 12-09 |
-| Arc 140T (Core Ultra 9 285H), Linux | 399-405 | 5.3-5.4 | 2026.12.11 |
-
-</details>
-
-<details>
-<summary><b>Qwen4 35B-A3B on Arc cards</b> (December 2026, experimental)</summary>
-
-Precise mode (the default) / fast mode (`--fast`). Generation after a 512-token prompt where the run gives it.
-
-| Card, file | Prompt 4K | Generation | Release |
-|---|---|---|---|
-| Arc Pro B70, Windows, UD-Q4_K_XL | 2,093-2,125 / 3,914-3,928 | 89.1-89.4 / 94.4 | prompts 2026.12.16.05 / .04 |
-| Arc Pro B70, Windows, UD-IQ4_XS | – | 93.6 / 99.7-99.8 | 2026.12.11.01 |
-| Arc Pro B70, Linux, UD-IQ4_XS | 1,870 / – | 88.6 / – | 2026.12.17.01 |
-| Arc Pro B60, Linux, UD-IQ4_XS | 1,153-1,156 / – | – | main, 12-08 |
-| Arc Pro B60, Linux, GSQ-RCO Q2_K_XL | 1,042 / 2,621 | 67.2 / 82.6 | prompts main, 12-15 / 12-16; generation 2026.12.13.02 |
-| Arc B580 12 GB, Windows, GSQ-RCO IQ3_S | 1,386 / 2,506 | – | 2026.12.16.06 / 2026.12.15.01 |
-| Arc B580 12 GB, Linux, GSQ-RCO IQ3_S | – | 57.6 / – | main, 12-11 |
-| Arc Pro B50 16 GB, Linux, UD-IQ4_XS | 742 / 1,226 | 40.9-43.0 / 43.3-43.6 | main, 12-09 |
-| Arc A770 16 GB, Windows, UD-IQ4_XS | 900-904 / – | 36.7-36.9 / – | 2026.12.11.02 |
-| Arc B390 (Core Ultra X7 358H), Windows, UD-IQ3_XXS | 462-470 / – | 21.4 / – | 2026.12.05.02 |
-| Arc B390, Windows, UD-IQ4_XS | 616 / – | – | 2026.12.16.02's defaults |
-| Arc 140V (Core Ultra 7 258V), Windows, UD-IQ4_XS | 277-283 / 559-583 | 21.7-23.4 / 24.9-26.1 | 2026.12.09.08 |
-| Arc 140V, Windows, UD-IQ4_XS | 333.6 / – | – | 2026.12.20.02's default (#128) |
-| Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 291-296 / 562-567 | 16.3-16.7 / 18.4 | 2026.12.09.08 / 12-11 |
-| Core Ultra 5 125H, Windows, UD-IQ4_XS | 228-291 / 508-518 | 16.8-17.7 / 16.9-19.4 | 2026.12.13.02 |
-
-</details>
-
-<details>
-<summary><b>Inkling 2 Mini on Arc cards</b> (December 2026)</summary>
-
-Plain generation, no drafting; the B-series rows read a real text.
-
-| Card, file | Prompt 4K / 16K | Generation | Release |
-|---|---|---|---|
-| Arc Pro B70, Linux, UD-Q4_K_XL | 2,527 / 2,567 | 64.3 | 2026.12.18.01 |
-| Arc Pro B60, Linux, GSQ-RCO IQ3_S | 1,818 / 1,732 | 55.4 | 2026.12.18.01; generation main, 12-15 |
-| Arc B580 12 GB, Windows, GSQ-RCO IQ3_S (66 % of the experts on the card) | 1,456 / 1,429 | 40.6-42.3 | 2026.12.18.01 |
-| Arc B580 12 GB, Linux, GSQ-RCO IQ3_S (68 % on the card) | 1,128 / 1,105 | – | 2026.12.18.01 |
-| Arc A770 16 GB, Linux, GSQ-RCO IQ3_S | 1,336 / – | 46.2 | 2026.12.17.01; generation main, 12-15 |
-
-The B-series rows ran the XMX attention (`ARC_ATTN_PLAN=tile=3`), a switch in 2026.12.18.01 and the default since
-2026.12.18.02.
-
-</details>
-
-<details>
-<summary><b>One model over several cards</b> (December 2026)</summary>
-
-| Setup, model | 1 card: prompt 4K / generation | Split: prompt 4K / generation | Release |
-|---|---|---|---|
-| 4 × Arc Pro B60, Windows, Qwen4 UD-IQ4_XS | 471 / 45.5 | 2 cards 702 / 48.7-49.1; 4 cards 872 / 51.4-51.5 | 2026.12.05.01 |
-| 2 × Arc A770, Linux, a 35B-A3B Q4_K_M | 2,096 / 69.7 | by tensors 3,122 / 64.9; by layers 2,864-2,872 / 71.3-71.6 | 2026.12.09.09 |
-| 2 × Arc A770, Linux, Qwen4 UD-Q4_K_M | 704 / 38.6 | by tensors 1,219 / 41.8 | 2026.12.09.09 |
-| 2 × Arc Pro B70, Linux, Qwen3.8 27B Q6_K_L | 2,770 / 20.3 | by tensors 3,329 / 35.0-35.1 | 2026.12.16.06 |
-| 2 × Arc Pro B70, Linux, Qwen3.6 35B-A3B UD-Q6_K | 2,001 / 111.5-115.5 | by tensors 4,630 / 137.2-138.2 | 2026.12.16.06 |
-| 2 × Arc Pro B70, Linux, Qwen4 UD-IQ4_XS | 1,992 / 88.0-88.6 | by tensors 2,591 / 89.2-90.0 | 2026.12.16.06 |
-
-On a slow link, split by layers (`--split layer`): two A770s, one in a PCIe 3.0 x4 slot, generate Qwen4 at 42.0 tok/s
-by layers against 16.9 by tensors. MTP drafting runs on both kinds of split (`--mtp`): by layers on two
-A770s the 27B goes from 22.6 to 40.8 tok/s on code and 28.3 on a story. Images work on both too.
-
-</details>
-
-How each number was measured, and every change with its before and after: **[docs/before-after.md](docs/before-after.md)**.
-
-## Supported models
-
-| Family | Models | Input | Drafts tokens with |
-|---|---|---|---|
-| Qwen3.5 / 3.6 / 3.8 | 0.8B-27B dense, 35B-A3B MoE, Flash Next (512 experts) | text, images (`mmproj`) | MTP block, DFlash2 |
-| Qwen4 (experimental) | 35B-A3B MoE (unsloth's UD-IQ4_XS), on Flash Next's path: precise mode by default (an int8 KV cache since 2026-12-22; `--precise-f16` the f16 one), `--fast` opt-in | text, images (`mmproj-BF16`) | MTP block, DFlash2 on request |
-| DeepSeek-V4.1 | Flash (384 experts: ISTA's GSQ-RCO IQ2_XS, Unsloth's UD-Q8_K_XL), one GPU or several | text | |
-| Gemma 4 | E4B, 12B, 26B-A4B MoE, 31B (Google's QAT Q4_0) | text, images, audio | Gemma 4 assistant drafters |
-| Inkling 2 | Mini (26B looped MoE, 128 experts; every quant type, NVFP4 UD files included) | text, images (`mmproj`, one GPU) | DSpark drafter (both file layouts) |
-| OCR | Xiaomi-OCR-0 | images, PDFs | |
-| Speech to text | Qwen3-ASR, Whisper large-v3 | audio, video | |
-
-GGUF files as they are (IQ1-IQ4, Q2_K-Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, MXFP4, NVFP4; F16 / BF16 matrices taken as Q8_0 at load, but a MoE
-model's experts in quantized types only: a BF16 MoE GGUF is refused before its expert file is written); the architectures, weight types and each
-model's details: [docs/models.md](docs/models.md).
-
-## The engine
-
-**inferzero** (`zero/`, `bin\serverz.exe`, `bin\runz.exe`) runs OpenCL-compiled kernels through **Level
-Zero**. It streams mixture-of-experts weights from the SSD (only the experts in use stay in GPU memory; the next
-layer's missing experts are read while the GPU computes the current one), and drafts with the MTP block, a DFlash2
-drafter or both. The automatic context gives the 35B and Flash Next 131,072 tokens, Gemma 4 26B 90K-131K. On GPUs
-without 8-lane sub-groups (Xe2 / Xe3) it builds its 8-lane kernels with 16 lanes, and where the GPU has XMX matrix
-engines the prompt GEMMs run on them after a start-up check against the DP4a kernels. A dense model that nearly
-fills a discrete card's memory keeps part of its weights in RAM, read over PCIe (`ARC_HOST_KEEP_GB` sets the room
-kept on the card): an Arc B580 12 GB runs Qwen3.8 27B that way.
-
-## Discrete Arc GPUs (experimental)
-
-Arc B-series cards (Xe2: B580, B570, Pro B50 / B60 / B65 / B70), A-series cards (Alchemist: A770, A750, A580,
-A380) and the Data Center GPU Max (Xe-HPC) run the same engine, with defaults of their own per GPU kind; the laptop's
-iGPU path never takes them. Their speed: [Results at a glance](#results-at-a-glance) and
-[the results page](https://rizagp.github.io/inferzero/results.html).
-
-One model can be split over several GPUs (`runz` / `serverz --gpus N`):
-- by tensors (the default): each GPU holds a share of every layer;
-- by layers (`--split layer`): each GPU holds a range of layers, for slow links or cards of different kinds.
-
-A GPU that hangs makes the request fail and `/health` answer 503 with `"status": "error"`; the server itself stays
-up, and new chat requests get a 503 at once, before anything streams (2026.12.20.02, #242). A model that cannot be
-split (Gemma 4) loads on one GPU; Inkling 2 splits both ways.
-Images and MTP drafting work on a split model; DFlash2 drafting is off there.
-
-How to measure on such a card, and every switch: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split model and
-its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
-
-## Documentation
-
-| | |
+| Component | Measured value |
 |---|---|
-| [docs/features.md](docs/features.md) | the best features: what each is for, how to use it, what it measured |
-| [USAGE.md](USAGE.md) | step by step: the launcher, the web UI, Pi, the server's options, troubleshooting |
-| [docs/install.md](docs/install.md) | the package, building from source, downloading models, checking the install |
-| [docs/server.md](docs/server.md) | running the server by hand (its API, caches, options), Pi, the `runz` CLI |
-| [docs/models.md](docs/models.md) | supported architectures and weight types, notes on the results |
-| [docs/architecture.md](docs/architecture.md) | how it works, the source layout, how it is validated |
-| [docs/before-after.md](docs/before-after.md) | every speed and accuracy change with its numbers |
-| [docs/lessons-intel-arc-igpu.md](docs/lessons-intel-arc-igpu.md) | what made LLM inference fast on this iGPU, and what did not |
-| [docs/review.md](docs/review.md), [docs/speed-progress.md](docs/speed-progress.md) | results, the story of the build, speed by date |
-| [docs/npu-experiment.md](docs/npu-experiment.md), [docs/multi-gpu.md](docs/multi-gpu.md) | the NPU next to the GPU; one model over several GPUs |
-| [docs/xe2-tuning.md](docs/xe2-tuning.md) | discrete Arc B-series cards: what was measured, the switches, the scripts to run |
-| [docs/qwen3-asr.md](docs/qwen3-asr.md), [docs/whisper-native.md](docs/whisper-native.md) | speech to text, transcripts and meetings |
-| [CHANGELOG.md](CHANGELOG.md), [QUEUE.md](QUEUE.md) | what changed recently; open work and decisions |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | where the speed is still missing, how to measure your card, how to send code |
+| CPU | **Intel Core Ultra 5 225H** (14 cores: 4 P + 8 E + 2 LP E) |
+| iGPU | **Intel(R) Arc(TM) 130T GPU (16GB)** |
+| Graphics driver | 32.0.101.9261 |
+| OS | Windows 11, version 10.0.26200 |
+| RAM | 32 GB (31.5 GiB visible) |
+| Model | Qwen4-35B-A3B Heretic v3 UD-IQ4_XS, 2 GGUF shards |
 
-## Support the project
+### All CPU models with Intel Arc 130T
 
-**Support this project so the code can run on real hardware, to make development faster and more accurate.**
-inferzero is built by one person on one laptop; today the speed work on discrete cards (B60, B70, A770) and the
-iGPUs with XMX (B390, 140V, 140T) is measured only by the users who own them, so every change waits for someone's
-run. Sponsorship buys test hardware, so each change can be measured and checked before it reaches you.
+According to Intel ARK (checked 2026-12-23), the CPU SKU that lists **Intel Arc 130T** is:
 
-> ### 🎯 Goal 1: a discrete Arc test bench ($350 a month)
->
-> **An Arc Pro B60 (24 GB) and a USB4 enclosure.** The card most inferzero users on discrete Arc run: tuned on it, a
-> change reaches B60 and B580 owners (the same chip) the same day, instead of after days of owners' test runs, and
-> its 24 GB fits the larger models whole. Three to four months at the goal pays for it; the receipt is posted in
-> [the sponsoring issue](https://github.com/rizagp/inferzero/issues/149).
->
-> **Next, goal 2: both Arc generations.** An A770 (Alchemist) next to the B60 (Battlemage), so both generations and
-> the two-GPU split are tested directly.
->
-> **[❤ Sponsor on GitHub](https://github.com/sponsors/rizagp)**
+| CPU | iGPU | Intel ARK specification |
+|---|---|---|
+| **Intel Core Ultra 5 225H** | **Intel Arc 130T** | Series 2, Arrow Lake-H, 14 cores, up to 4.9 GHz, 18 MB cache, 63 INT8 TOPS GPU |
 
-**Can you lend a card?** If you work at Intel or an Arc card maker and can lend a Pro B70 (or a B60 before goal 1 is
-reached), the bench would cover the cards most inferzero users run: please [open an issue](https://github.com/rizagp/inferzero/issues/new) or
-get in touch through the sponsor page.
+Intel's ARK table lists no other CPU SKU with Arc 130T. Related Arrow Lake-H models such as Core Ultra 5 235H, Core Ultra 7 255H/265H and Core Ultra 9 285H use **Arc 140T**, not Arc 130T. Core Ultra 5 225U uses Intel Graphics, not Arc 130T.
 
-Other ways to help: the website's [Help out page](https://rizagp.github.io/inferzero/help.html#sponsor).
+Intel ARK footnote: Arc graphics are available only on select H-series systems with qualifying thermal design, at least 16 GB of system memory in a dual-channel configuration, and OEM enablement. Some systems may report **Intel Graphics** instead of Arc 130T; check the GPU name in Task Manager, dxdiag or GPU-Z.
 
-## License
+Search keywords: **Intel Arc 130T, Core Ultra 5 225H, Arrow Lake-H, Qwen4 35B A3B, inferzero, original precision, KL, prefill, decode, MTP**.
 
-inferzero is licensed under the [Apache License 2.0](LICENSE).
+## What this branch changes
 
-IQ codebook tables and Unicode category tables are generated from ggml / llama.cpp sources (MIT License).
-`third_party/` contains minja (MIT) and nlohmann/json (MIT).
+The branch adds an opt-in original-precision path for Qwen4 35B-A3B on Arc 130T. All experiment switches are off by default; upstream defaults and other models are not changed.
 
-inferzero is an independent project, not made or endorsed by Intel. Intel, the Intel logo and Arc are trademarks of
-Intel Corporation or its subsidiaries.
+- Per-layer long-prompt int8 attention on layers **23, 27, 31, 35, 39**, with both f16 and int8 KV caches; decode and MTP verification remain FP32.
+- Prompt experts single-pass from layer **12**; decode and small verification passes keep the two-pass path.
+- First-layer HC correction, exact FSC103/TM16 tiles and the exact `gq=4,u1=1,fz=8` attention plan.
+- MTP draft vocabulary 65,536 tokens plus a Han supplement generated from the model's own GGUF vocabulary; the main model still verifies over the full vocabulary.
+- The tested `exact` configuration does **not** enable H8/H8R or the relaxed-precision modes.
+
+## Measured results (original precision only)
+
+### Speed
+
+Measured on the system above. Values are representative single runs; the machine has run-to-run variation and these are not a complete A/B/B/A campaign.
+
+| Run | GPU kernel total | pp4096 wall-clock (three runs) | MTP tg96 en / chat / code |
+|---|---:|---|---|
+| final `exact` validation | **10368.8 ms** | **371.7 / 391.3 / 384.5 t/s** | **26.66 / 17.57 / 27.17 t/s** |
+| `exact`, post-reboot check | 10865.1 ms | 357.2 / 350.6 / 351.7 t/s | not measured |
+| original `strict`, post-reboot check | 12052.5 ms | 302.6 / 315.4 / 313.9 t/s | not measured |
+
+The post-reboot same-state comparison is **10865.1 vs 12052.5 ms GPU time** (about 9.9% lower) and **357.2 vs 302.6 t/s** on the first pp4096 run (about 18% higher); these are single-run observations, not a universal speed claim. The final validation run is the best representative result for this branch.
+
+MTP generation used full-vocabulary verification. Greedy outputs in the final run had hashes: English `8CB38F94CA915C2C`, chat `A765AFDD6B4DD56D`, code `10EA0D20D0A62B58`.
+
+### Accuracy on our self-built fixtures
+
+These fixtures are supplementary and were used during tuning; they are **not** the upstream official test set.
+
+| Fixture | KL mean | KL max | same top token (raw) | same top token, near-ties excluded |
+|---|---:|---:|---:|---:|
+| English 480 | 0.00657 | 0.34523 | 462/480 | 456/468 = 97.4% |
+| Chinese/code 193 | 0.00550 | 0.04188 | 186/193 | 183/184 = 99.5% |
+| Math 219 | 0.01473 | 0.38017 | 210/219 | 203/208 = 97.6% |
+| C++ tech 253 | 0.00836 | 0.23930 | 245/253 | 240/245 = 98.0% |
+| Chinese chat 83 | 0.00776 | 0.06065 | 79/83 | 77/79 = 97.5% |
+| Python 115 | 0.01535 | 1.00220 | 114/115 | 113/114 = 99.1% |
+| 4608-token long prompt, last 128 positions | 0.00001 | 0.00032 | 128/128 | 128/128 = 100% |
+| Decode 480 | 0.00070 | 0.03343 | 477/480 | 466/468 = 99.6% |
+
+The long-prompt test covers only the final 128 positions of one 4608-token mixed prompt; its relative L2 is 20.445% and top-5 overlap 0.845. A small mean KL does not mean full numerical equivalence.
+
+### Official `bench/kl_options.ps1` check
+
+The official script was run with `USAGE.md`'s fixed 480-token slice, full and sparse-64 CPU FP32 references. The table below contains only original-precision rows (the script's relaxed fast rows are intentionally omitted).
+
+| Option | Against | KL mean | KL max | same top token (raw) | near-ties excluded |
+|---|---|---:|---:|---:|---:|
+| upstream default sparse attention | sparse64 | 0.02415 | 0.70607 | 449/480 | 436/457 = 95.4% |
+| upstream `ARC_QSA=0` full attention | full | 0.01958 | 0.50773 | 447/480 | 439/456 = 96.3% |
+| original `strict` | full | 0.01316 | 0.52964 | 458/480 | 444/456 = 97.4% |
+| this branch's `exact` | full | **0.01113** | 0.31749 | 461/480 | **446/456 = 97.8%** |
+| this branch's `exact` + `ARC_QSA_TOPK=64` | sparse64 | **0.02277** | 1.51060 | 449/480 | **435/457 = 95.2%** |
+
+**Status against upstream's stated gate:** the upstream rule asks for mean KL <= 0.015 **and** near-tie-excluded top-token agreement >= 98%. The current `exact` passes the full-reference KL but misses the 98% top-token gate (97.8%); against the official sparse-64 row it misses both gates. The upstream default itself also misses these gates on this corpus. This branch is therefore a **research/experimental fork**, not an upstream-accepted configuration.
+
+## Build and run the original-precision profile
+
+Build `runz` and `serverz` from this branch, then build the vocabulary helper:
+
+```powershell
+.\build.ps1 zero\runz.cpp zero\serverz.cpp
+.\build.ps1 tools\draft_vocab_han.cpp
+.\bin\draft_vocab_han.exe <model.gguf> scripts\draft-vocab\han-248320.txt
+```
+
+Set the environment for the final `exact` configuration (PowerShell example):
+
+```powershell
+$env:ARC_XCOPY = '0'
+$env:ARC_FN_PRECISE = '1'
+$env:ARC_Q4_EXACT = '1'
+$env:ARC_Q4_EXPERT_FROM = '12'
+$env:ARC_Q4_ATT8_MASK = '0x8888800000'
+$env:ARC_ATTN_PLAN = 'gq=4,u1=1,fz=8'
+$env:ARC_Q4_FSC103 = '1'
+$env:ARC_GEMV_MT_Q2F = '1'
+$env:ARC_HC_DOWN2 = '1'
+$env:ARC_HC_DOWN2_SG8 = '1'
+$env:ARC_HC_CNORM_VEC = '1'
+$env:ARC_H8 = '0'
+$env:ARC_MTP_VOCAB = '65536'
+$env:ARC_MTP_SUPPLEMENT = '<repo>\scripts\draft-vocab\han-248320.txt'
+```
+
+Use `--attn-f32` (the tested command also used `--mtp` for generation). For `serverz`, the mixed-attention mask disables saved states; use `--no-prefix-cache --session-cache-gb 0`. Do not enable `ARC_H8` or an int8-KV profile with this exact configuration.
+
+## Limits and status
+
+- This is an **unofficial experimental branch**. No pull request is currently proposed to upstream.
+- The official top-token gate is not yet met; do not describe this branch as fully passing upstream accuracy rules.
+- Only the single-GPU, single-slot Qwen4 35B-A3B UD-IQ4_XS configuration on Arc 130T was tested. Other models, GPUs, multi-GPU modes and other drafters are not claimed.
+- The tested build is Windows-only; Linux was not verified.
+- The measured long-context accuracy is limited to the final 128 positions of one 4608-token prompt.
+- Earlier larger Attention masks were rejected; the next mask step caused a GPU reset during exploration and is not included. After a GPU hang, reboot before further GPU work.
+- Relaxed-precision profiles are outside the scope of this branch's results and are not published here.
+
+## License and attribution
+
+This fork retains the upstream [LICENSE](LICENSE) and [NOTICE](NOTICE). Upstream inferzero is Apache License 2.0. See [FORK-NOTICE.md](FORK-NOTICE.md) for the fork notice. No endorsement by the upstream authors is implied.

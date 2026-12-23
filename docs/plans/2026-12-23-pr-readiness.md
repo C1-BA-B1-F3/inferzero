@@ -1,6 +1,9 @@
 # Qwen4 Arc 130T exact: PR readiness checks
 
-This is a local review record, not a PR or an upstream compatibility claim. No push has been made.
+This is a local review record, not a PR or an upstream compatibility claim. No PR has been proposed to upstream.
+The branch was later published as an unofficial research branch in the fork; the official `bench/kl_options.ps1`
+result did not meet upstream's top-token gate. See the fork `README.md` and `README.zh-CN.md` for the final
+published measurements and limitations.
 
 ## Baseline and cleanup
 
