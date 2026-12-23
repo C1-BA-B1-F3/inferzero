@@ -452,7 +452,7 @@
   int state_flags() const {
     const uint64_t m = q4_attn_mask_;
     const int mixed = m ? (int)(((m ^ (m >> 20) ^ (m >> 40)) & 0x3fffff) << 9) : 0;
-    const int profile = personal_ ? 512 | (personal_h8_from_ << 10) | (personal_ex_from_ << 16) | (personal_mask_ << 22) : 0;
+    const int profile = q4_exact_ ? 512 | (q4_expert_from_ << 16) : 0;
     return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) |
            (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0) | (q4_strict_ ? 256 : 0) | mixed | profile;
   }  // (2: the removed

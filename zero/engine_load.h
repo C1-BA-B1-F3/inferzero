@@ -1211,11 +1211,6 @@
       } else if (!tp_att_idle_) {
         load_attn(L, p);
       }
-      // Never rotate the same resident matrix conditionally on the chunk size.
-      if (personal_ && il >= personal_h8_from_) {
-        for (auto* w : {&L.qkv, &L.z, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo})
-          w->personal_h8 = w->raw && w->role >= 0 && w->role < 7 && (personal_mask_ & (1 << w->role));
-      }
       // (ARC_TP_ATT_KVSPLIT: a shard past the kv-heads (tp_att_idle_) skips the attention, tp_attn_idle, so it loads
       //  neither the layer's attention weights nor its KV cache; ctx_bytes counts none, and the expert cache and
       //  --ctx auto get the room. hp.n_head_kv stays 1 there, so no kernel changes. The KV walkers (kv_layers,

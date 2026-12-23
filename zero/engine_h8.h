@@ -86,6 +86,8 @@
       h8f_off_ = (size_t)max_chunk * aq_max_k();
       h8f_defs_ = " -DH8F=" + std::to_string(h8f_off_);
     }
+    if (h8_env() && q2mm_ && !opt.dry)
+      zlog::eprintf("inferzero: ARC_H8 is not for a two-pass model: its prompt GEMMs stay as they are\n");
     if (h8_env() && !q2mm_ && npu_wanted() && !opt.dry)
       zlog::eprintf("inferzero: ARC_H8 is off with ARC_NPU (both convert the same weights)\n");
     // (H8 is this GPU's default, and the NPU turns it off: a B390's 27B 4K prompt 628 tok/s alone, 194-330 with the
@@ -113,7 +115,7 @@
     return hb;
   }
   bool h8_ok(const GpuWeight& w) const {
-    return h8_ && (!personal_ || w.personal_h8) && w.role >= 0 && w.role <= 10 &&
+    return h8_ && w.role >= 0 && w.role <= 10 &&  // (weight_role's named matrices of the text model)
            (w.gemm_qtype == (int)GGML_Q8_0 || (w.gemm_qtype >= 100 && w.gemm_qtype <= 103)) && w.K % 256 == 0 && w.N % 16 == 0 &&
            (!h8_row() || (w.K / h8_block(w.K) <= 32 && w.K <= 130000));  // (H8R: red[32]; the sum over K within int32)
   }

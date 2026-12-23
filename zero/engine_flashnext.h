@@ -139,7 +139,7 @@
     float eps = hp.eps;
     // Correct the first pair of mixers before planning the fused norm (the
     // float projections need xn stored). Keep the GPU-safe Q8_0/Q8S weights.
-    const bool correct = (q4_strict_ || personal_) && first_layer && T > 8 && !spec_ && batch_.empty();
+    const bool correct = (q4_strict_ || q4_exact_) && first_layer && T > 8 && !spec_ && batch_.empty();
     const bool w8 = !correct && hc_w8_ok(down, up);
     // (the up projection and the mean in one launch, ARC_HC_UPMIX: zero/gemm/strategies/mixer.h. res: from the streams,
     //  ARC_HC_CNORM, until that form's first-use check says no)

@@ -62,7 +62,6 @@ struct GpuWeight {
   cl_mem wq = nullptr, wh = nullptr;  // resident GEMM form (W8, or repacked Q8_0); null = decode just in time
   int gemm_qtype = 0;                 // zero/kernels/gemm.cl QTYPE
   int role = 0;                       // just-in-time W8 staging slot (one per matrix role within a layer)
-  bool personal_h8 = false;          // immutable per-weight decision: resident rotations are in place
   // (matmul1's one-token GEMV, chosen at its first launch and kept: a launch builds no kernel key, ~6 strings, and
   //  looks nothing up, ~330 times a token; a split model's shard threads shared the heap's lock for them on Windows,
   //  issue #4, 2026-11-21. g1k[q2_fuse_]; guk: gemv_gu's gate + up kernel, on the gate's weight. The same kernels)
@@ -918,12 +917,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // Opt-in for the measured single-device Qwen4 35B profile. Keep the same
     // two-plane buffers: small chunks, MTP and every dense matmul still need them.
     q4_strict_ = getenv("ARC_Q4_STRICT") && atoi(getenv("ARC_Q4_STRICT")) == 1;
-    personal_ = getenv("ARC_Q4_PERSONAL") && atoi(getenv("ARC_Q4_PERSONAL")) == 1;
-    if (personal_) {
+    q4_exact_ = getenv("ARC_Q4_EXACT") && atoi(getenv("ARC_Q4_EXACT")) == 1;
+    if (q4_exact_) {
       if (!hp.qwen4 || hp.n_layer != 40 || hp.n_embd != 2048 || !q2_ || !q2mm_ || q4_strict_ ||
-          !h8_ || !h8_row() || h8_q2() || !h8_env() || tp_on() || opt.pp_size > 1 || npu_wanted() ||
-          opt.slots > 1 || !opt.dflash.empty() || !opt.dspark.empty())
-        throw std::runtime_error("ARC_Q4_PERSONAL requires single-GPU Qwen4 35B precise + H8R");
+          h8_ || opt.attn_int8 || tp_on() || opt.pp_size > 1 || npu_wanted() || opt.slots > 1 ||
+          !opt.dflash.empty() || !opt.dspark.empty())
+        throw std::runtime_error("ARC_Q4_EXACT requires single-GPU Qwen4 35B precise, float attention, no H8");
       auto param = [](const char* key, int def, int hi) {
         const char* v = getenv(key);
         if (!v) return def;
@@ -932,11 +931,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         if (end == v || *end || n < 0 || n > hi) throw std::runtime_error(std::string("bad ") + key);
         return (int)n;
       };
-      personal_h8_from_ = param("ARC_PERSONAL_H8_FROM", 12, 40);
-      personal_ex_from_ = param("ARC_PERSONAL_EX_FROM", 12, 40);
-      personal_mask_ = param("ARC_PERSONAL_MASK", 7, 127);
-      if (!opt.dry) LOG_INF("inferzero: Q4 personal: H8 from %d roles %d, single prompt experts from %d\n",
-                            personal_h8_from_, personal_mask_, personal_ex_from_);
+      q4_expert_from_ = param("ARC_Q4_EXPERT_FROM", 12, 40);
+      if (!opt.dry) LOG_INF("inferzero: Q4 exact: single prompt experts from %d\n", q4_expert_from_);
     }
     if (q4_strict_) {
       if (!hp.qwen4 || hp.n_layer != 40 || hp.n_embd != 2048 || !q2_ || !q2mm_ || opt.attn_int8 ||
@@ -2239,13 +2235,13 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   bool q2mm_ = false;
   bool q4_strict_ = false;
   uint64_t q4_attn_mask_ = 0;
-  bool personal_ = false;
-  int personal_h8_from_ = 0, personal_ex_from_ = 0, personal_mask_ = 0;
+  bool q4_exact_ = false;
+  int q4_expert_from_ = 12;
   bool q4_attn8(int layer) const {
     return layer >= 0 && layer < 64 && ((q4_attn_mask_ >> layer) & 1);
   }
   bool q4_single_expert(int layer) const {
-    return ((q4_strict_ && layer >= 16) || (personal_ && layer >= personal_ex_from_)) &&
+    return ((q4_strict_ && layer >= 16) || (q4_exact_ && layer >= q4_expert_from_)) &&
            layer < hp.n_layer && cur_T_ > 8 && !spec_ && !q2_off_ && batch_.empty();
   }
   // (Gemma 4 E2B / E4B prompts: the global layers' attention on the int8 K / V copy, attn_ps, instead of the float
@@ -2378,13 +2374,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                std::to_string(c_off) + " not a multiple of 4 floats (16-byte block writes)");
     if (p.route == gemm::Route::H8) {  // (ARC_H8=1, zero/engine_h8.h; h8_takes, the same test as layer_ffn's)
       const GemmRouteScope rs(*this, gemm::Route::H8);
-      if (personal_) {
-        q2_fused_ = true;  // this product uses only its main plane
-        if (w.K == hp.n_embd && (w.role == 0 || w.role == 1 || (w.role >= 3 && w.role <= 5))) {
-          H8Src src(this, hco_);
-          return h8_matmul(name, w, Mp, C, ldc, c_off, acc, act32);
-        }
-      }
       return h8_matmul(name, w, Mp, C, ldc, c_off, acc, act32);
     }
     mm_tile(name, w, p.tile, Mp, C, ldc, c_off, acc, act32);
