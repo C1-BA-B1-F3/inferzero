@@ -1211,7 +1211,8 @@
       const size_t before = ids.size();
       int id;
       while ((int)ids.size() < N && in_ids >> id) take(id);
-      if (!opt.dry) LOG_INF("inferzero: MTP draft supplement: %zu extra rows\n", ids.size() - before);
+      if (!opt.dry) LOG_INF("inferzero: draft head supplement: %zu extra rows (full-vocab verification unchanged)\n",
+                            ids.size() - before);
     }
     for (int id = 0; id < V && (int)ids.size() < N; ++id) take(id);  // (past the list: the lowest ids, BPE's first merges)
     std::sort(ids.begin(), ids.end());  // (so the first of equal logits is the lowest id, as in the full head)

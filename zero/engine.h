@@ -920,7 +920,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     q4_exact_ = getenv("ARC_Q4_EXACT") && atoi(getenv("ARC_Q4_EXACT")) == 1;
     if (q4_exact_) {
       if (!hp.qwen4 || hp.n_layer != 40 || hp.n_embd != 2048 || !q2_ || !q2mm_ || q4_strict_ ||
-          h8_ || opt.attn_int8 || tp_on() || opt.pp_size > 1 || npu_wanted() || opt.slots > 1 ||
+          h8_ || h8_env() || opt.attn_int8 || tp_on() || opt.pp_size > 1 || npu_wanted() || opt.slots > 1 ||
+          gemm_kind() != gemm::Kind::XeLPGPlus || !cl_.sg8 || !zrt::integrated() ||
           !opt.dflash.empty() || !opt.dspark.empty())
         throw std::runtime_error("ARC_Q4_EXACT requires single-GPU Qwen4 35B precise, float attention, no H8");
       auto param = [](const char* key, int def, int hi) {
@@ -946,7 +947,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // Saved states are disabled whenever the mixed-attention mask is active.
     if (q4_attn_mask_) {
       if (!hp.qwen4 || hp.n_layer != 40 || opt.attn_int8 || kv8_precise_on() || tp_on() || opt.pp_size > 1 ||
-          npu_wanted() || opt.slots > 1 || !opt.dflash.empty() || !opt.dspark.empty())
+          npu_wanted() || opt.slots > 1 || !opt.dflash.empty() || !opt.dspark.empty() ||
+          gemm_kind() != gemm::Kind::XeLPGPlus || !cl_.sg8 || !zrt::integrated())
         throw std::runtime_error("ARC_Q4_ATT8_MASK needs single-GPU Qwen4, float attention, one slot and no other drafter");
       LOG_INF("inferzero: Q4 prompt attention: int8 layer mask 0x%llx; decode remains float\n",
               (unsigned long long)q4_attn_mask_);
@@ -1094,7 +1096,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     if (!opt.dry) x16_init();  // (the f16 XMX prompt GEMM: zero/xe2/engine_xe2.h)
     if (!opt.dry) xw_init();   // (the H8R GEMM with wider XMX tiles: the 140T preset and discrete cards' H8 (h8_auto_), or ARC_GEMM_XW=1: zero/xe2/engine_xw.h)
-    if (!opt.dry) xw_sb_init();  // (the H8 SB GEMM (per-256 scales) on the wide XMX tile, ARC_H8_SB=1 ARC_GEMM_XW_SB=1: the same file)
     if (!opt.dry) h8p_init();  // (ARC_H8_DENSE, after the tile's check: the same file)
     if (!opt.dry && hp.ssm_nv > 0) gdnx_init();  // (the chunked DeltaNet on XMX, ARC_GDN_CHUNK=3: the same file)
     if (!opt.dry && hp.ssm_nv > 0) gdna_init();  // (its products made ahead, ARC_GDN_AHEAD: the same file)

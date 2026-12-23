@@ -24,9 +24,6 @@ static int hc_upmix_env() {
 struct HcUpmixPlan {
   int tm = 0;
   bool xmx = false, g256 = true, res = false;  // (res: xn from the streams, -DHX_RES, ARC_HC_CNORM)
-  bool sg8 = false;  // (the 8-lane XMX form, hc_x.cl -DHX_SG8 hc_upmix_sg8: Q8_0 rows on the Arc 130T / 125H)
-  bool w4 = false;   // (four columns a lane, hc_x.cl -DHX_W4 hc_upmix_w4: the streams read 256 bytes a message)
-  int jn = 4;        // (its chunks: ceil(hc_lr / 64), the rest multiplies zero activations)
   bool ahead = false;  // (each stream's rows read before its products, -DHX_AHEAD, ARC_HC_UPMIX_AHEAD)
 };
 HcUpmixPlan plan_hc_upmix(const GpuWeight& up, int KP, int Mp) const {
@@ -43,25 +40,8 @@ HcUpmixPlan plan_hc_upmix(const GpuWeight& up, int KP, int Mp) const {
   } else if ((up.type != kHcQ8S && up.type != kHcQ4S) || !up.raw)  // (Q4S: 2026-12-23, the Q4_K rows' exact form)
     return p;
   p.xmx = gemm_on_xmx(GGML_Q8_0);
-  // (the 8-lane XMX form: where the Q8_0 rows have no 16-lane XMX tile, as on the Arc 130T / 125H. ARC_HC_UPMIX_SG8=1
-  //  asks for it without the engine's XMX switch, =0 off; the same sums and expressions in the same order, checked at
-  //  its first use)
-  {
-    const char* e8 = getenv("ARC_HC_UPMIX_SG8");
-    p.sg8 = !p.xmx && cl_.sg8 && cl_.xmx && up.type == GGML_Q8_0 && (e8 ? atoi(e8) != 0 : xmx_);
-  }
-  // (four columns a lane: the streams, the norm weights and the mean are read and written 256 bytes a message, where
-  //  the time goes (134 MB a call at 34 % of the bandwidth with 64-byte messages); and only the chunks of the low-rank
-  //  input that are not zero. Off by default: it spilled 9-26 KB a thread and its first-use check did not pass on this
-  //  driver (2026-12-22). ARC_HC_UPMIX_W4=1 asks for it)
-  {
-    const char* e4 = getenv("ARC_HC_UPMIX_W4");
-    p.w4 = !p.xmx && !p.sg8 && up.type == kHcQ8S && e4 && atoi(e4) != 0;
-    p.jn = std::clamp((hp.hc_lr + 63) / 64, 1, 4);
-  }
   const bool xelp = zrt::grf_xe_lp();
-  // (four columns a lane: 8 tokens a sub-group, one 8-row tile: the register file at 256 has to hold four columns' sums)
-  int tm = env > 1 ? env : p.w4 ? 8 : p.sg8 ? 16 : p.xmx ? 32 : xelp ? 8 : 16;
+  int tm = env > 1 ? env : p.xmx ? 32 : xelp ? 8 : 16;
   while (tm > 8 && Mp % tm) tm /= 2;
   p.tm = tm;
   p.g256 = !xelp && tm > 8;
@@ -75,8 +55,7 @@ HcUpmixPlan plan_hc_upmix(const GpuWeight& up, int KP, int Mp) const {
 // each form's first-use check: 1 the same bits, -1 it differed or did not build (the separate launches kept)
 std::unordered_map<int, int> hc_upmix_state_;
 int hc_upmix_key(const GpuWeight& up, const HcUpmixPlan& p, bool res) const {
-  return (p.w4 ? 4096 : 0) + (p.sg8 ? 2048 : 0) + (up.type == kHcQ4S ? 1024 : 0) +
-         (p.ahead ? 512 : 0) + (res ? 256 : 0) + p.tm * 4 +
+  return (up.type == kHcQ4S ? 1024 : 0) + (p.ahead ? 512 : 0) + (res ? 256 : 0) + p.tm * 4 +
          (up.type == kHcQ8S ? 2 : 0) + (p.xmx ? 1 : 0);
 }
 
@@ -86,13 +65,11 @@ cl_kernel hc_upmix_kernel(const GpuWeight& up, const HcUpmixPlan& p) {
   const std::string defs = grf + "-DHX_TM=" + std::to_string(p.tm) +
                            (p.xmx ? " -DHX_XMX" : "") + (q8s ? " -DHX_Q8S" : "") + (q4s ? " -DHX_Q4S" : "") +
                            ((q8s || q4s) && q2mm_ ? " -DHX_CHAIN" : "") +
-                           (p.xmx ? " -DHX_XMX" : "") + (p.sg8 ? " -DHX_SG8" : "") + (q8s ? " -DHX_Q8S" : "") +
-                           (p.w4 ? " -DHX_W4 -DHX_JN=" + std::to_string(p.jn) : "") +
-                           (q8s && q2mm_ ? " -DHX_CHAIN" : "") + (p.res ? " -DHX_RES" : "") + (p.ahead ? " -DHX_AHEAD" : "");
+                           (p.res ? " -DHX_RES" : "") + (p.ahead ? " -DHX_AHEAD" : "");
   struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
   cl_.soft_fail = true;
   try {
-    return kernel("hcx", defs, p.w4 ? "hc_upmix_w4" : p.sg8 ? "hc_upmix_sg8" : "hc_upmix");
+    return kernel("hcx", defs, "hc_upmix");
   } catch (const std::exception& e) {
     zlog::eprintf("inferzero: hc_upmix does not build (%s): the mixers' separate launches kept (please report)\n",
                   e.what());
@@ -114,14 +91,12 @@ void hc_upmix(cl_kernel k, const GpuWeight& up, const HcUpmixPlan& p, int Mp, cl
   const int rows = Mp / p.tm;
   int wgy = 1;
   while (wgy < 4 && rows % (wgy * 2) == 0) wgy *= 2;
-  // (the 8-lane form: 16 columns a sub-group of 8 lanes, so E / 2 work-items a row group; four columns a lane: 64 a
-  //  sub-group, so E / 4)
-  size_t gws[2] = {(size_t)(p.sg8 ? E / 2 : p.w4 ? E / 4 : E), (size_t)rows}, lws[2] = {(size_t)(p.sg8 ? 8 : 16), (size_t)wgy};
+  size_t gws[2] = {(size_t)E, (size_t)rows}, lws[2] = {16, (size_t)wgy};
   const uint64_t act = 2ull * Mp * (256 + 4) + 4ull * Mp * W + 4ull * Mp * E;
   // (the activation-bytes budget counts the planned products: Q8_0 rows' up was one, hc_gemm_q8s never was)
   if (zrt::launch_stats && up.type == GGML_Q8_0) gemm::act_bytes_n.fetch_add(act, std::memory_order_relaxed);
   launch_bytes((uint64_t)W * (up.type == kHcQ8S ? 320 : up.type == kHcQ4S ? 192 : 288) + act,
-               4ull * Mp * W * 256, p.xmx || p.sg8);
+               4ull * Mp * W * 256, p.xmx);
   run("hc_upmix", k, 2, gws, lws);
 }
 
@@ -151,11 +126,9 @@ void hc_upmix_first_use(int key, int Mp, int act32, const Old& run_old) {
   const bool same = a == b;
   hc_upmix_state_[key] = same ? 1 : -1;
   zlog::eprintf("inferzero: HC mixers' up projection and mean in one launch (ARC_HC_UPMIX, %d tokens, %s, %s rows"
-                "%s%s%s): %s\n",
-                key % 256 / 4, key & 2048 ? "XMX, 8 lanes" : key & 1 ? "XMX" : "DP4a",
-                key & 1024 ? "Q4S" : key & 2 ? "Q8S" : "Q8_0",
-                key & 4096 ? ", four columns a lane" : "", key % 512 >= 256 ? ", from the streams" : "",
-                key % 1024 >= 512 ? ", rows read ahead" : "",
+                "%s%s): %s\n",
+                key % 256 / 4, key & 1 ? "XMX" : "DP4a", key & 1024 ? "Q4S" : key & 2 ? "Q8S" : "Q8_0",
+                key % 512 >= 256 ? ", from the streams" : "", key % 1024 >= 512 ? ", rows read ahead" : "",
                 same ? "the separate launches' results bit for bit"
                      : "DIFFERS: the separate launches kept (please report)");
 }

@@ -517,11 +517,7 @@
     // (gemm_check's load without the matrices: no repacked or decoded copy either; the stage buffers sized as for a
     //  just-in-time model)
     const bool absent = leave_out_;
-    // (ARC_W8_Q8_RESIDENT=1: keep the repacked Q8_0 copies of a MoE model too, ~1.5 GB, instead of decoding them into
-    //  the stage buffers for every prompt chunk (decode_w8: 600-670 ms of a 4K prompt here, 1,027 ms in the fast mode).
-    //  The expert cache gives up the room; the 22 GB GPU share of 2026-12-22 has it)
-    static const bool q8_keep = getenv("ARC_W8_Q8_RESIDENT") && atoi(getenv("ARC_W8_Q8_RESIDENT")) != 0;
-    if (type == GGML_Q8_0 && (!w8_resident || (hp.moe && !q8_keep) || absent)) {
+    if (type == GGML_Q8_0 && (!w8_resident || hp.moe || absent)) {
       w.gemm_qtype = (int)type;
       stage_need_q_[w.role] = std::max(stage_need_q_[w.role], w8_bytes_q(N, K));
       stage_need_h_[w.role] = std::max(stage_need_h_[w.role], w8_bytes_h(N, K));

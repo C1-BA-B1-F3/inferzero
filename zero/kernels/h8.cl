@@ -122,67 +122,6 @@ __kernel void h8_act(__global const uint* restrict aq, __global const float* res
   if (t % 64 == 0) asch[(size_t)(e0 / 256) * M + m] = rot_scale(amax);
 }
 
-// The same rotation in registers (rot.cl: no local-memory stages, no barriers), one sub-group per block of a token's
-// row, the int8 values at one scale per 256-superblock: h8_act's results in another addition order (the stages run in
-// another order, each value keeps its index). The lane's values of chunk c are 64 r + 4 l + b with r in [4c, 4c + 4),
-// so a superblock's largest value is a sub-group reduction, as the token's was in h8r_act.
-// grid (16 * K / HB * M), local (16 * K / HB)
-__attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void h8sb_act(__global const uint* restrict aq, __global const float* restrict asc, int act32,
-                       __global uint* restrict aqh, __global float* restrict asch, int M, int K) {
-  __local float red[32 * 4];
-  const int m = get_group_id(0), bk = get_sub_group_id();
-  const uint l = get_sub_group_local_id();
-  float v[ROT_NV];
-  __global const uint* qr = aq + (size_t)m * (K / 4) + bk * (HB / 4);
-  // (the scales of value e of the row at asc[(e / 32) * M + m] with act32, else [(e / 256) * M + m])
-  __global const float* sr = asc + (size_t)(act32 ? bk * (HB / 32) : bk * (HB / 256)) * M + m;
-#pragma unroll
-  for (int r = 0; r < ROT_NV / 4; ++r) {
-    const uint i0 = 64 * r + 4 * l;  // (the lane's 4 values of this 64, in the block)
-    const uint word = intel_sub_group_block_read(qr + r * SG);
-    float sc;
-    if (act32) {
-      const float s0 = sr[(size_t)(2 * r) * M], s1 = sr[(size_t)(2 * r + 1) * M];
-      sc = l < 8 ? s0 : s1;
-    } else {
-      sc = sr[(size_t)(r / 4) * M];
-    }
-#pragma unroll
-    for (int b = 0; b < 4; ++b) v[4 * r + b] = rot_sign(sc * (float)(char)(word >> (8 * b)), i0 + b);
-  }
-  rot_block(v);
-  // ---- each 256-superblock's largest |value| over the sub-group's lanes
-  float m4[HB / 256];
-#pragma unroll
-  for (int c = 0; c < HB / 256; ++c) {
-    float mm = 0.0f;
-#pragma unroll
-    for (int r = 4 * c; r < 4 * c + 4; ++r)
-#pragma unroll
-      for (int b = 0; b < 4; ++b) mm = fmax(mm, fabs(v[4 * r + b]));
-    m4[c] = mm;
-  }
-  float amax[HB / 256];
-#pragma unroll
-  for (int c = 0; c < HB / 256; ++c) {
-    const float sgm = sub_group_reduce_max(m4[c]);
-    if (l == 0) red[bk * 4 + c] = sgm;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-#pragma unroll
-  for (int c = 0; c < HB / 256; ++c) {
-    amax[c] = red[bk * 4 + c];
-    if (l == 0) asch[(size_t)(bk * (HB / 256) + c) * M + m] = rot_scale(amax[c]);
-  }
-  __global uint* ar = aqh + (size_t)m * (K / 4) + bk * (HB / 4);
-#pragma unroll
-  for (int r = 0; r < ROT_NV / 4; ++r) {
-    const int c = r / 4;
-    intel_sub_group_block_write(ar + r * SG, rot_pack(v + 4 * r, amax[c] > 0.0f ? 127.0f / amax[c] : 0.0f));
-  }
-}
-
 // ---- H8R (gemm.cl QTYPE 111): one int8 scale per weight column and one per token, the rotation in registers
 // (rot.cl, put in front of this file by the engine). One sub-group rotates one block of HB values of one column or one
 // token, ROT_NV per lane, with no barrier between stages, where h8_weights / h8_act above take one per stage.
@@ -305,59 +244,6 @@ __kernel void h8r_weights(__global uint* wq, __global const uint* restrict wh, _
   __global uint* wr = wq + h8r_region(K);
 #pragma unroll
   for (int i = 0; i < WPL; ++i) wr[256 * i + o] = tq[colm * TP + w0 + SG * i];
-}
-
-// H8 SB (gemm.cl QTYPE 110) in registers, as h8r_weights above with one scale per 256-superblock and column instead
-// of one per column: a superblock lies inside one block, so its largest value is a sub-group reduction and no second
-// pass over the weight is needed (h8r_colmax's). The lane's word i holds the block's values 4 (WPL l + i) .. + 3, of
-// chunk (WPL l) / 64: WPL divides 64, so all of a lane's words lie in one 256-superblock, and the lanes of a chunk
-// are the 64 / WPL of them side by side. The same values as h8_weights in another addition order (each value keeps
-// its index).
-// grid (N / 16 * 256, K / HB), local (256, 1)
-__attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void h8sb_weights(__global uint* wq, __global const uint* restrict wh, __global float* restrict hh, int K) {
-  __local uint tw[SG * TP];
-  __local uint tq[SG * TP];
-  float v[ROT_NV];
-  h8r_stage(wq, K, tw);
-  h8r_column(wh, K, tw, v);
-  const int c = get_sub_group_id(), l = get_sub_group_local_id();
-  const int g = get_group_id(0), blk = get_group_id(1), nsb = K / 256;
-#ifdef H8SB_W64
-  // (one scale a 64 values: this lane's 64-value chunk of the block is (WPL l) / 16, the 16 / WPL lanes of a chunk
-  //  side by side; hh[group][chunk][column])
-  const int ch = (WPL * l) / 16;
-  float mm = 0.0f;
-#pragma unroll
-  for (int i = 0; i < WPL; ++i) {
-#pragma unroll
-    for (int b = 0; b < 4; ++b) mm = fmax(mm, fabs(v[4 * i + b]));
-  }
-#pragma unroll
-  for (int h = 1; h < 16 / WPL; h <<= 1) mm = fmax(mm, intel_sub_group_shuffle_xor(mm, h));
-  if (l % (16 / WPL) == 0) hh[((size_t)g * (K / 64) + blk * (HB / 64) + ch) * SG + c] = rot_scale(mm);
-#else
-   const int ch = (WPL * l) / 64;  // (this lane's superblock of the block)
-   float mm = 0.0f;
-#pragma unroll
-   for (int i = 0; i < WPL; ++i) {
-#pragma unroll
-     for (int b = 0; b < 4; ++b) mm = fmax(mm, fabs(v[4 * i + b]));
-   }
-   // (the largest over the lanes of this chunk: 64 / WPL lanes side by side)
-#pragma unroll
-   for (int h = 1; h < 64 / WPL; h <<= 1) mm = fmax(mm, intel_sub_group_shuffle_xor(mm, h));
-   if (l % (64 / WPL) == 0) hh[((size_t)g * nsb + blk * (HB / 256) + ch) * SG + c] = rot_scale(mm);
-#endif
-  const float iv = mm > 0.0f ? 127.0f / mm : 0.0f;  // (the scale stored is rot_scale(mm), the 1 / sqrt(HB) in it)
-#pragma unroll
-  for (int i = 0; i < WPL; ++i) tq[c * TP + WPL * l + i] = rot_pack(v + 4 * i, iv);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  // (lane lid writes words lid / 16 + 16 i of column lid % 16, as h8r_stage read them)
-  const int lid = get_local_id(0), colm = lid % SG, w0 = lid / SG;
-  __global uint* wr = wq + h8r_region(K);
-#pragma unroll
-  for (int i = 0; i < WPL; ++i) wr[256 * i + lid] = tq[colm * TP + w0 + SG * i];
 }
 #else
 // A token's row: its blocks, one sub-group each, into int8 at the token's one scale (asch[M]). The source: the f32
